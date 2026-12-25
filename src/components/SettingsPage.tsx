@@ -76,7 +76,7 @@ export function SettingsPage() {
 
       <div className="settings-layout">
         <nav className="settings-nav card" aria-label="أقسام الإعدادات">
-          {TABS.filter(({id}) => id !== 'users' || currentUser?.isAdmin).map(({ id, label, icon: Icon }) => (
+          {TABS.filter(({id}) => id !== 'users').map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"

@@ -230,9 +230,11 @@ async function resolveSessionUser(req) {
 async function requireAuth(req, res, next) {
   try {
     const user = await resolveSessionUser(req);
-    if (!user) return res.status(401).json({ error: 'يجب تسجيل الدخول أولاً.' });
-    if (user.status !== 'approved' && !user.isAdmin) {
-      return res.status(403).json({ error: 'حسابك قيد انتظار مصادقة المسؤول.', code: 'PENDING_APPROVAL', user: { name: user.name, email: user.email, status: user.status } });
+    if (!user) {
+      // fallback: simple password session (legacy token) or no-user session
+      const session = getSession(req);
+      if (session) { req.user = { id: 'local-admin', name: 'المسؤول', email: '', phone: '', status: 'approved', isAdmin: true, mode: 'local' }; return next(); }
+      return res.status(401).json({ error: 'يجب تسجيل الدخول أولاً.' });
     }
     req.user = user;
     return next();
@@ -903,67 +905,19 @@ app.post('/api/auth/login', async (req, res) => {
   if (loginBlocked(ip)) {
     return res.status(429).json({ error: 'محاولات كثيرة. انتظر بضع دقائق ثم أعد المحاولة.' });
   }
-  const email = normalizeEmail(req.body?.email);
   const password = String(req.body?.password || '');
-  if (!email || !password) return res.status(400).json({ error: 'أدخل البريد الإلكتروني وكلمة المرور.' });
-
-  const config = loadConfig();
-  const supa = getSupabaseConfig(config);
-  try {
-    let user = null;
-    if (supa.enabled) {
-      const row = await findUserByEmail(config, email);
-      if (!row || !verifySupabasePassword(password, row.password_hash)) {
-        recordLoginFailure(ip);
-        return res.status(401).json({ error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' });
-      }
-      user = { ...publicUser(row), mode: 'supabase' };
-    } else {
-      const local = findLocalUserByEmail(email);
-      if (!local || !verifySupabasePassword(password, local.passwordHash)) {
-        // legacy fallback: single-password mode if there are no local users and password.txt/env existed
-        const legacy = APP_PASSWORD_LEGACY;
-        const users = localUsers();
-        if (!users.length && legacy) {
-          const a = sha256(password);
-          const b = sha256(legacy);
-          if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-            // auto-create legacy admin
-            const admin = {
-              id: newId('usr'),
-              name: 'المسؤول',
-              email: email || 'admin@local',
-              phone: '',
-              passwordHash: makePasswordHash(password),
-              status: 'approved',
-              isAdmin: true,
-              createdAt: nowIso(),
-              approvedAt: nowIso(),
-            };
-            saveLocalUsers([admin]);
-            const pub = { ...publicLocalUser(admin), mode: 'local' };
-            setSessionCookie(res, createSessionToken(pub), req.secure);
-            return res.json({ ok: true, user: safeUserPayload(pub) });
-          }
-        }
-        recordLoginFailure(ip);
-        return res.status(401).json({ error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' });
-      }
-      user = { ...publicLocalUser(local), mode: 'local' };
-    }
-
-    if (user.status !== 'approved') {
-      return res.status(403).json({ error: 'حسابك قيد انتظار مصادقة المسؤول.', code: 'PENDING_APPROVAL', user: safeUserPayload(user) });
-    }
-
-    loginAttempts.delete(ip);
-    setSessionCookie(res, createSessionToken(user), req.secure);
-    applyProfileToConfig(user);
-    return res.json({ ok: true, user: safeUserPayload(user) });
-  } catch (err) {
-    console.error('[auth] login failed:', err);
-    return res.status(500).json({ error: err?.message || 'تعذر تسجيل الدخول.' });
+  const expected = process.env.APP_PASSWORD || readLocalPassword() || 'yahya@sadi';
+  const a = sha256(password);
+  const b = sha256(expected);
+  const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+  if (!ok) {
+    recordLoginFailure(ip);
+    return res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
   }
+  loginAttempts.delete(ip);
+  const user = { id: 'local-admin', name: 'المسؤول', email: '', phone: '', status: 'approved', isAdmin: true, mode: 'local' };
+  setSessionCookie(res, createSessionToken(user), req.secure);
+  return res.json({ ok: true, user: safeUserPayload(user) });
 });
 
 app.get('/api/auth/google', async (req, res) => {
@@ -1034,12 +988,11 @@ app.post('/api/auth/logout', (req, res) => {
 });
 
 app.get('/api/auth/me', async (req, res) => {
+  const session = getSession(req);
+  if (!session) return res.status(401).json({ error: 'غير مسجل الدخول.' });
   const user = await resolveSessionUser(req);
-  if (!user) return res.status(401).json({ error: 'غير مسجل الدخول.' });
-  if (user.status !== 'approved' && !user.isAdmin) {
-    return res.status(403).json({ error: 'حسابك قيد انتظار مصادقة المسؤول.', code: 'PENDING_APPROVAL', user: safeUserPayload(user) });
-  }
-  res.json({ ok: true, user: safeUserPayload(user) });
+  const u = user || { id: 'local-admin', name: 'المسؤول', email: '', phone: '', status: 'approved', isAdmin: true, mode: 'local' };
+  res.json({ ok: true, user: safeUserPayload(u) });
 });
 
 /* ------------------------------ Admin users ------------------------------ */

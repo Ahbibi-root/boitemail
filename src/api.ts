@@ -74,8 +74,8 @@ export const api = {
   authState: () => request<{ ok: boolean; mode: 'supabase' | 'local'; supabaseEnabled: boolean; hasLocalUsers: boolean; needsSetup: boolean }>('/api/auth/state', {}, { silent401: true }),
   register: (payload: { name: string; email: string; phone: string; password: string }) =>
     request<{ ok: boolean; pending: boolean; user: any }>('/api/auth/register', jsonBody(payload)),
-  login: (payload: { email: string; password: string }) =>
-    request<{ ok: boolean; user?: any; code?: string }>('/api/auth/login', jsonBody(payload), { silent401: true }),
+  login: (password: string) =>
+    request<{ ok: boolean; user?: any }>('/api/auth/login', jsonBody({ password }), { silent401: true }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   me: () => request<{ ok: boolean; user: any }>('/api/auth/me', {}, { silent401: true }),
   adminUsers: () => request<{ users: any[]; mode: string }>('/api/admin/users'),
