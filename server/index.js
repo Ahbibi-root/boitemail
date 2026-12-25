@@ -1611,7 +1611,7 @@ app.put('/api/settings/supabase', requireAuth, requireAdmin, (req, res) => {
   const config = loadConfig();
   const body = req.body || {};
   const next = { ...(config.supabase || { url: '', anonKey: '', adminEmail: '' }) };
-  if (body.url !== undefined) next.url = String(body.url || '').trim().replace(//+$/, '');
+  if (body.url !== undefined) next.url = String(body.url || '').trim().replace(/\/+$/, '');
   if (body.anonKey !== undefined) {
     const v = String(body.anonKey || '').trim();
     if (v && v !== '__KEEP__') next.anonKey = v;
