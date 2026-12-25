@@ -184,7 +184,7 @@ export function detectPriority(email, category, deadline) {
   const triggers = [];
 
   if (/عاجل|مستعجل|فورا|فوري|باقصي سرعه|في اقرب وقت ممكن جدا/.test(norm)) {
-    score += 3;
+    score += 5;
     triggers.push('الرسالة تحمل صيغة الاستعجال');
   }
   if (/خلال\s*(24|48)\s*ساعه|خلال\s*(يوم|يومين)|قبل نهايه اليوم/.test(norm)) {
