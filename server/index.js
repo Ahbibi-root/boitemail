@@ -69,6 +69,15 @@ function readLocalPassword() {
 
 const APP_PASSWORD_LEGACY = process.env.APP_PASSWORD || readLocalPassword() || '';
 
+function normalizeEmail(email) { return String(email || '').trim().toLowerCase(); }
+function normalizePhone(phone) { return String(phone || '').trim().replace(/[^\d+]/g, ''); }
+
+
+function getSupabaseConfig(config = {}) {
+  const cfg = config?.supabase && typeof config.supabase === 'object' ? config.supabase : {};
+  return { url: String(cfg.url||''), anonKey: String(cfg.anonKey||''), adminEmail: String(cfg.adminEmail||''), enabled: false };
+}
+function isSupabaseEnabled() { return false; }
 function sha256(value) {
   return crypto.createHash('sha256').update(String(value)).digest();
 }
