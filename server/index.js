@@ -69,6 +69,10 @@ function readLocalPassword() {
 
 const APP_PASSWORD_LEGACY = process.env.APP_PASSWORD || readLocalPassword() || '';
 
+function sha256(value) {
+  return crypto.createHash('sha256').update(String(value)).digest();
+}
+
 /* ---------------------------------- Auth --------------------------------- */
 
 function getSessionSecret() {
