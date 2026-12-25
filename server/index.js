@@ -59,7 +59,21 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 
 const PORT = Number(process.env.PORT) || 8787;
 const HOST = process.env.HOST || '127.0.0.1';
-const APP_PASSWORD = process.env.APP_PASSWORD || 'sadiyahya';
+
+function readLocalPassword() {
+  try {
+    const file = path.join(DATA_DIR, 'password.txt');
+    if (fs.existsSync(file)) {
+      const value = fs.readFileSync(file, 'utf8').trim();
+      if (value.length >= 8) return value;
+    }
+  } catch {
+    // fall back to env/default
+  }
+  return '';
+}
+
+const APP_PASSWORD = process.env.APP_PASSWORD || readLocalPassword() || 'sadiyahya';
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 /* -------------------------------------------------------------------------- */
@@ -136,15 +150,15 @@ function parseCookies(header) {
   return out;
 }
 
-function setSessionCookie(res, token) {
+function setSessionCookie(res, token, secure = false) {
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${Math.floor(SESSION_MAX_AGE_MS / 1000)}`,
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${Math.floor(SESSION_MAX_AGE_MS / 1000)}${secure ? '; Secure' : ''}`,
   );
 }
 
-function clearSessionCookie(res) {
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0`);
+function clearSessionCookie(res, secure = false) {
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0${secure ? '; Secure' : ''}`);
 }
 
 function isAuthed(req) {
@@ -658,6 +672,9 @@ async function schedulerTick() {
 
 const app = express();
 app.disable('x-powered-by');
+// Behind a local reverse proxy/tunnel (cloudflared, nginx) the forwarded proto/IP
+// should be honored so HTTPS cookies and per-client login limits work correctly.
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '25mb' }));
 
 app.use((req, res, next) => {
@@ -688,12 +705,12 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(401).json({ error: 'كلمة المرور غير صحيحة. تحقق منها ثم أعد المحاولة.' });
   }
   loginAttempts.delete(ip);
-  setSessionCookie(res, createSessionToken());
+  setSessionCookie(res, createSessionToken(), req.secure);
   return res.json({ ok: true });
 });
 
 app.post('/api/auth/logout', (req, res) => {
-  clearSessionCookie(res);
+  clearSessionCookie(res, req.secure);
   res.json({ ok: true });
 });
 
@@ -1551,7 +1568,7 @@ const server = app.listen(PORT, HOST, () => {
   console.log(`  ➜  علب البريد المضافة: ${config.mailboxes.length} | المحرك النشط: ${PROVIDER_DEFAULTS[config.ai.activeProvider]?.name || config.ai.activeProvider}`);
   const wa = publicWhatsAppSettings(config.whatsapp);
   console.log(`  ➜  إشعارات واتساب: ${wa.enabled ? `مفعّلة — القناة: ${wa.activeChannelLabel}${wa.simulated ? ' (محاكاة)' : ''} — الرقم: ${wa.phone}` : 'غير مفعّلة'}`);
-  console.log(`  ➜  كلمة مرور الدخول مضبوطة عبر APP_PASSWORD (الافتراضية: sadiyahya).\n`);
+  console.log(`  ➜  كلمة مرور الدخول مضبوطة (APP_PASSWORD أو server/data/password.txt).\n`);
   // Restore an already-linked WhatsApp Web session (free automatic channel).
   initWhatsAppLinked();
   // Kick off the auto-sync scheduler shortly after startup.
