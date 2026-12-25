@@ -71,6 +71,11 @@ function jsonBody(payload: Json): RequestInit {
 /* ---------------------------------- auth ---------------------------------- */
 
 export const api = {
+  listSenders: () => request<{ senders: any[]; suggestions: any[] }>('/api/senders'),
+  saveSender: (payload: { email: string; name?: string; company?: string; notes?: string }) =>
+    request<{ sender: any; created: boolean }>('/api/senders', jsonBody(payload)),
+  deleteSender: (id: string) => request<{ ok: boolean }>(`/api/senders/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
   authState: () => request<{ ok: boolean; mode: 'supabase' | 'local'; supabaseEnabled: boolean; hasLocalUsers: boolean; needsSetup: boolean }>('/api/auth/state', {}, { silent401: true }),
   register: (payload: { name: string; email: string; phone: string; password: string }) =>
     request<{ ok: boolean; pending: boolean; user: any }>('/api/auth/register', jsonBody(payload)),
@@ -131,6 +136,9 @@ export const api = {
 
   deleteEmail: (id: string) =>
     request<{ ok: boolean; id: string }>(`/api/emails/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  bulkDeleteEmails: (ids: string[]) =>
+    request<{ ok: boolean; removed: string[]; count: number }>('/api/emails/bulk-delete', jsonBody({ ids })),
 
   attachmentUrl: (emailId: string, attachmentId: string, download = false) =>
     `/api/emails/${encodeURIComponent(emailId)}/attachments/${encodeURIComponent(attachmentId)}/content${download ? '?download=1' : ''}`,

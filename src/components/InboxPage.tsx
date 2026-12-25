@@ -32,6 +32,8 @@ export function InboxPage() {
   const [onlyUnread, setOnlyUnread] = useState(false);
   const [sortBy, setSortBy] = useState<'date' | 'priority'>('date');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [busy, setBusy] = useState<Record<string, string | null>>({});
   const [syncing, setSyncing] = useState(false);
   const [composer, setComposer] = useState<{ emailId: string; templateId: string | null } | null>(null);
@@ -93,7 +95,35 @@ export function InboxPage() {
   const patchDeadline = async (email: Email, v: string) => { const deadline = v ? new Date(`${v}T09:00:00`).toISOString() : null; patchLocal(email.id, (e) => ({ ...e, deadline })); try { const res = await api.patchEmail(email.id, { deadline }); patchLocal(email.id, () => res.email); } catch { toast('تعذر تحديث المهلة.', 'error'); } };
   const analyzeEmail = async (email: Email) => { setBusyFor(email.id, 'analyze'); try { const res = await api.analyzeEmail(email.id); patchLocal(email.id, () => res.email); toast(res.warning || 'تم تحديث تحليل الرسالة.', res.warning ? 'warning' : 'success'); } catch (err) { toast(err instanceof Error ? err.message : 'تعذر تحليل الرسالة.', 'error'); } finally { setBusyFor(email.id, null); } };
   const notifyWhatsApp = async (email: Email) => { setBusyFor(email.id, 'wa'); try { const res = await api.notifyEmail(email.id, true); patchLocal(email.id, () => res.email); setSettings(res.settings); mergeNotifications(res.notifications); toast(res.message, res.ok ? 'success' : 'warning'); } catch (err) { toast(err instanceof Error ? err.message : 'تعذر إرسال إشعار واتساب.', 'error'); } finally { setBusyFor(email.id, null); } };
-  const deleteEmail = async (email: Email) => { const ok = window.confirm('حذف هذه الرسالة من الواجهة؟ لن تُحذف من Gmail ولن تتم مزامنتها مرة أخرى.'); if (!ok) return; setBusyFor(email.id, 'delete'); try { await api.deleteEmail(email.id); setEmails((list) => list.filter((e) => e.id !== email.id)); setSelectedId((id) => (id === email.id ? null : id)); toast('تم حذف الرسالة من الواجهة.', 'success'); } catch (err) { toast(err instanceof Error ? err.message : 'تعذر حذف الرسالة.', 'error'); } finally { setBusyFor(email.id, null); } };
+  const deleteEmail = async (email: Email) => { const ok = window.confirm('حذف هذه الرسالة من الواجهة؟ لن تُحذف من Gmail ولن تتم مزامنتها مرة أخرى.'); if (!ok) return; setBusyFor(email.id, 'delete'); try { await api.deleteEmail(email.id); setEmails((list) => list.filter((e) => e.id !== email.id)); setSelectedId((id) => (id === email.id ? null : id)); setSelectedIds((s) => { const n = new Set(s); n.delete(email.id); return n; }); toast('تم حذف الرسالة من الواجهة.', 'success'); } catch (err) { toast(err instanceof Error ? err.message : 'تعذر حذف الرسالة.', 'error'); } finally { setBusyFor(email.id, null); } };
+
+  const toggleSelect = (id: string) => setSelectedIds((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const toggleSelectAllVisible = () => setSelectedIds((prev) => {
+    const visible = filtered.map((e) => e.id);
+    const allSelected = visible.length > 0 && visible.every((id) => prev.has(id));
+    const n = new Set(prev);
+    for (const id of visible) { if (allSelected) n.delete(id); else n.add(id); }
+    return n;
+  });
+  const bulkDelete = async () => {
+    const ids = filtered.filter((e) => selectedIds.has(e.id)).map((e) => e.id);
+    if (!ids.length) { toast('حدد رسائل أولاً.', 'info'); return; }
+    const ok = window.confirm('حذف ' + ids.length + ' رسالة من الواجهة؟ لن تُحذف من Gmail ولن تتم مزامنتها مرة أخرى.');
+    if (!ok) return;
+    setBulkBusy(true);
+    try {
+      const res = await api.bulkDeleteEmails(ids);
+      const gone = new Set(res.removed || ids);
+      setEmails((list) => list.filter((e) => !gone.has(e.id)));
+      setSelectedIds((prev) => { const n = new Set(prev); for (const id of gone) n.delete(id); return n; });
+      setSelectedId((id) => (id && gone.has(id) ? null : id));
+      toast('تم حذف ' + (res.count || ids.length) + ' رسالة من الواجهة.', 'success');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'تعذر حذف الرسائل.', 'error');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
   const syncNow = async () => {
     setSyncing(true);
     try {
@@ -144,6 +174,18 @@ export function InboxPage() {
 
       <div className={cn('inbox-grid', selectedEmail && 'detail-open')}>
         <section className="inbox-list" aria-label="قائمة الرسائل">
+          <div style={{display:'flex',alignItems:'center',gap:10,padding:'10px 12px',borderBottom:'1px solid var(--line,#e5e7eb)',background:'var(--card,#fff)',position:'sticky',top:0,zIndex:2,flexWrap:'wrap'}}>
+            <label style={{display:'inline-flex',alignItems:'center',gap:8,fontSize:13,cursor:'pointer'}}>
+              <input type="checkbox" checked={filtered.length>0 && filtered.every(e=>selectedIds.has(e.id))} onChange={toggleSelectAllVisible} />
+              <span>تحديد الكل</span>
+            </label>
+            <span style={{fontSize:12,color:'var(--muted,#6b7280)'}}>{selectedIds.size > 0 ? (selectedIds.size + ' محددة') : ''}</span>
+            <div style={{marginInlineStart:'auto'}}>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => void bulkDelete()} disabled={bulkBusy || selectedIds.size===0} title="حذف الرسائل المحددة من الواجهة فقط">
+                {bulkBusy ? <Loader2 size={14} className="spin" /> : <Trash2 size={14} />} حذف المحدد
+              </button>
+            </div>
+          </div>
           {filtered.length === 0 ? (
             <div className="empty-state"><Inbox size={34} /><h3>لا توجد رسائل مطابقة</h3><p>جرّب تعديل البحث أو إلغاء بعض الفلاتر.</p></div>
           ) : (
@@ -156,6 +198,9 @@ export function InboxPage() {
                 return (
                   <li key={email.id}>
                     <article className={cn('mail-item', `pri-${email.priority}`, !email.isRead && 'unread', email.isReplied && 'replied', isSelected && 'selected')} onClick={() => void selectEmail(email)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void selectEmail(email); } }}>
+                      <div style={{display:'flex',alignItems:'flex-start',paddingTop:4}} onClick={(e)=>e.stopPropagation()}>
+                        <input type="checkbox" checked={selectedIds.has(email.id)} onChange={() => toggleSelect(email.id)} aria-label="تحديد الرسالة" />
+                      </div>
                       <div className={cn('avatar', `tone-${tone}`)}>{initials(email.from?.name || email.from?.email)}</div>
                       <div className="mail-main">
                         <div className="mail-top">

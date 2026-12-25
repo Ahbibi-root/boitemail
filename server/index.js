@@ -1169,6 +1169,25 @@ app.patch('/api/emails/:id', requireAuth, async (req, res) => {
   res.json({ email: freshEmail, whatsapp });
 });
 
+app.post('/api/emails/bulk-delete', requireAuth, (req, res) => {
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+  if (!ids.length) return res.status(400).json({ error: 'لم يتم تحديد أي رسالة.' });
+  const db = loadDb();
+  const idSet = new Set(ids);
+  const removed = [];
+  db.emails = (db.emails || []).filter((e) => {
+    if (!idSet.has(e.id)) return true;
+    suppressMailRecord(db, e);
+    removed.push(e.id);
+    return false;
+  });
+  if (removed.length) {
+    db.notifications = (db.notifications || []).filter((n) => !idSet.has(n.emailId));
+    saveDb();
+  }
+  res.json({ ok: true, removed, count: removed.length });
+});
+
 app.delete('/api/emails/:id', requireAuth, (req, res) => {
   const db = loadDb();
   const idx = db.emails.findIndex((e) => e.id === req.params.id);
@@ -1568,6 +1587,79 @@ app.delete('/api/archive/:id', requireAuth, (req, res) => {
   res.json({ ok: true, removed });
 });
 
+
+
+/* --------------------------------- Senders -------------------------------- */
+
+function normalizeSenderEmail(v){ return String(v||'').trim().toLowerCase(); }
+
+function senderSuggestions(db){
+  const registered = new Set((db.senders||[]).map(s=>normalizeSenderEmail(s.email)).filter(Boolean));
+  const seen = new Map();
+  for(const e of (db.emails||[])){
+    const email = normalizeSenderEmail(e?.from?.email);
+    if(!email || registered.has(email) || seen.has(email)) continue;
+    seen.set(email, {
+      email,
+      name: String(e?.from?.name || '').trim(),
+      company: String(e?.company || '').trim(),
+      lastSeen: e?.date || e?.createdAt || null,
+      sampleSubject: String(e?.subject || '').trim(),
+      count: 1,
+    });
+  }
+  for(const e of (db.emails||[])){
+    const email = normalizeSenderEmail(e?.from?.email);
+    const it = seen.get(email);
+    if(it) it.count = (it.count||0) + 1;
+  }
+  // fix double count: we initialized 1 and added again
+  for(const it of seen.values()){ it.count = Math.max(1, (it.count||1) - 1); }
+  return [...seen.values()].sort((a,b)=> new Date(b.lastSeen||0)-new Date(a.lastSeen||0));
+}
+
+app.get('/api/senders', requireAuth, (req, res) => {
+  const db = loadDb();
+  const senders = (db.senders||[]).slice().sort((a,b)=> new Date(b.createdAt||0)-new Date(a.createdAt||0));
+  res.json({ senders, suggestions: senderSuggestions(db) });
+});
+
+app.post('/api/senders', requireAuth, (req, res) => {
+  const db = loadDb();
+  const email = normalizeSenderEmail(req.body?.email);
+  if(!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'بريد المرسل غير صالح.' });
+  if(!Array.isArray(db.senders)) db.senders = [];
+  const existing = db.senders.find(s => normalizeSenderEmail(s.email) === email);
+  if(existing){
+    if(req.body?.name !== undefined) existing.name = String(req.body.name||'').trim().slice(0,120);
+    if(req.body?.company !== undefined) existing.company = String(req.body.company||'').trim().slice(0,160);
+    if(req.body?.notes !== undefined) existing.notes = String(req.body.notes||'').trim().slice(0,300);
+    existing.updatedAt = nowIso();
+    saveDb();
+    return res.json({ sender: existing, created:false });
+  }
+  const sender = {
+    id: newId('snd'),
+    email,
+    name: String(req.body?.name || '').trim().slice(0,120),
+    company: String(req.body?.company || '').trim().slice(0,160),
+    notes: String(req.body?.notes || '').trim().slice(0,300),
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+  };
+  db.senders.push(sender);
+  saveDb();
+  res.json({ sender, created:true });
+});
+
+app.delete('/api/senders/:id', requireAuth, (req, res) => {
+  const db = loadDb();
+  const before = (db.senders||[]).length;
+  db.senders = (db.senders||[]).filter(s => s.id !== req.params.id);
+  if(db.senders.length === before) return res.status(404).json({ error: 'المرسل غير موجود.' });
+  saveDb();
+  res.json({ ok:true });
+});
 /* --------------------------------- Settings ------------------------------ */
 
 app.get('/api/settings', requireAuth, (req, res) => {

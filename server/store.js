@@ -103,6 +103,7 @@ export function loadDb() {
   if (!Array.isArray(dbCache.templates)) dbCache.templates = [];
   if (!Array.isArray(dbCache.archive)) dbCache.archive = [];
   if (!Array.isArray(dbCache.notifications)) dbCache.notifications = [];
+  if (!Array.isArray(dbCache.senders)) dbCache.senders = [];
 
   // Merge model-doc templates (idempotent) so they are saved/available even for existing DBs.
   let mergedTemplates = false;
