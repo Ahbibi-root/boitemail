@@ -61,6 +61,7 @@ const DIST_DIR = path.join(ROOT, 'dist');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 
 const PORT = Number(process.env.PORT) || 8787;
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const HOST = process.env.HOST || '127.0.0.1';
 
 function readLocalPassword() {
