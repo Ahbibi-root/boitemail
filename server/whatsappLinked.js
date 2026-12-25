@@ -10,7 +10,10 @@ import {
   DisconnectReason,
   Browsers,
 } from '@whiskeysockets/baileys';
-import { DATA_DIR, nowIso } from './store.js';
+import { fileURLToPath } from 'node:url';
+import { nowIso } from './store.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * Free, fully automatic WhatsApp channel: links this PC as a WhatsApp "linked
@@ -19,7 +22,7 @@ import { DATA_DIR, nowIso } from './store.js';
  * third-party gateway, no API key and no subscription.
  */
 
-const AUTH_DIR = path.join(DATA_DIR, 'whatsapp-linked');
+const AUTH_DIR = path.join(__dirname, 'data', 'whatsapp-linked');
 
 const state = {
   status: 'disconnected', // disconnected | connecting | qr | connected | error

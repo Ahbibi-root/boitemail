@@ -142,10 +142,15 @@ sudo chmod 644 /etc/cron.d/boitemail-backup
         $remoteScript += @"
 sudo mkdir -p /opt/boitemail/data
 sudo tar -xzf $remote/data.tar.gz -C /opt/boitemail/data
-sudo chown -R 1000:1000 /opt/boitemail/data
 "@
     }
     $remoteScript += @"
+sudo mkdir -p /opt/boitemail/data
+if [ ! -s /opt/boitemail/data/password.txt ]; then
+  openssl rand -hex 12 | tr -d '\n' | sudo tee /opt/boitemail/data/password.txt > /dev/null
+fi
+sudo chmod 600 /opt/boitemail/data/password.txt
+sudo chown -R 1000:1000 /opt/boitemail/data
 cd /opt/boitemail
 sudo docker compose up -d --build
 sudo docker compose ps
@@ -180,10 +185,14 @@ sudo docker compose ps
     Write-Host ''
     Write-Host '============================================================'
     Write-Host "  ONLINE URL : $url"
-    if ($MigrateData -and (Test-Path -LiteralPath (Join-Path $project 'server\data\password.txt'))) {
-        $pw = (Get-Content -LiteralPath (Join-Path $project 'server\data\password.txt') -Raw).Trim()
-        Write-Host "  PASSWORD   : $pw"
+    $remotePw = ''
+    try {
+        $remotePw = ((& ssh @sshArgs $target 'cat /opt/boitemail/data/password.txt' 2>$null) -join '').Trim()
+    } catch { }
+    if (-not $remotePw -and $MigrateData -and (Test-Path -LiteralPath (Join-Path $project 'server\data\password.txt'))) {
+        $remotePw = (Get-Content -LiteralPath (Join-Path $project 'server\data\password.txt') -Raw).Trim()
     }
+    if ($remotePw) { Write-Host "  PASSWORD   : $remotePw" }
     Write-Host '  Data folder on VM (persistent): /opt/boitemail/data'
     Write-Host '  Daily backups   on VM         : /opt/boitemail/backups'
     Write-Host '============================================================'
