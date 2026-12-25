@@ -30,9 +30,14 @@ export function defaultConfig() {
     },
     whatsapp: { ...WHATSAPP_DEFAULTS },
     preferences: {
-      signature: 'يحيى سعدي\nمحامٍ – قانون التأمين\nمكتب المحاماة – قسم التأمين',
+      signature: '',
       defaultTone: 'formal',
       autoAnalyze: true,
+    },
+    supabase: {
+      url: '',
+      anonKey: '',
+      adminEmail: '',
     },
   };
 }
@@ -171,4 +176,34 @@ export function newId(prefix = 'id') {
 
 export function nowIso() {
   return new Date().toISOString();
+}
+
+
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+
+export function loadUsers() {
+  if (!fs.existsSync(USERS_FILE)) return [];
+  try {
+    const data = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveUsers(users) {
+  atomicWrite(USERS_FILE, Array.isArray(users) ? users : []);
+}
+
+export function getLocalPassword() {
+  const env = (process.env.APP_PASSWORD || '').trim();
+  if (env) return env;
+  try {
+    const file = path.join(DATA_DIR, 'password.txt');
+    if (fs.existsSync(file)) {
+      const v = fs.readFileSync(file, 'utf8').trim();
+      if (v) return v;
+    }
+  } catch {}
+  return '';
 }

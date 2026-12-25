@@ -15,6 +15,9 @@ import {
   mailboxDefaults,
   newId,
   nowIso,
+  loadUsers,
+  saveUsers,
+  getLocalPassword,
 } from './store.js';
 import {
   CATEGORY_IDS,
@@ -61,75 +64,83 @@ const PORT = Number(process.env.PORT) || 8787;
 const HOST = process.env.HOST || '127.0.0.1';
 
 function readLocalPassword() {
-  try {
-    const file = path.join(DATA_DIR, 'password.txt');
-    if (fs.existsSync(file)) {
-      const value = fs.readFileSync(file, 'utf8').trim();
-      if (value.length >= 8) return value;
-    }
-  } catch {
-    // fall back to env/default
-  }
-  return '';
+  return getLocalPassword();
 }
 
-const APP_PASSWORD = process.env.APP_PASSWORD || readLocalPassword() || 'sadiyahya';
-const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const APP_PASSWORD_LEGACY = process.env.APP_PASSWORD || readLocalPassword() || '';
 
-/* -------------------------------------------------------------------------- */
-/*                                   Auth                                     */
-/* -------------------------------------------------------------------------- */
-
-function sha256(value) {
-  return crypto.createHash('sha256').update(String(value)).digest();
-}
+/* ---------------------------------- Auth --------------------------------- */
 
 function getSessionSecret() {
   const file = path.join(DATA_DIR, '.session-secret');
   try {
     if (fs.existsSync(file)) {
-      const existing = fs.readFileSync(file, 'utf8').trim();
-      if (existing.length >= 32) return existing;
+      const v = fs.readFileSync(file, 'utf8').trim();
+      if (v) return v;
     }
-  } catch {
-    // regenerate below
-  }
-  const secret = crypto.randomBytes(48).toString('hex');
+  } catch {}
+  const secret = crypto.randomBytes(32).toString('hex');
   try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(file, secret, { encoding: 'utf8', mode: 0o600 });
-  } catch {
-    // in-memory secret is still usable for this process
+  } catch (err) {
+    console.warn('[auth] could not persist session secret:', err?.message);
   }
   return secret;
 }
 
 const SESSION_SECRET = getSessionSecret();
-const SESSION_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+const SESSION_MAX_AGE_MS = 30 * 24 * 3600 * 1000;
 const SESSION_COOKIE = 'mizan_session';
 
 function sessionSignature(payload) {
   return crypto
     .createHmac('sha256', SESSION_SECRET)
-    .update(`${payload}:${sha256(APP_PASSWORD).toString('hex')}`)
-    .digest('hex');
+    .update(payload)
+    .digest('base64url');
 }
 
-function createSessionToken() {
-  const payload = `${Date.now() + SESSION_MAX_AGE_MS}.${crypto.randomBytes(12).toString('hex')}`;
-  return `${payload}.${sessionSignature(payload)}`;
+function createSessionToken(user) {
+  const payloadObj = {
+    exp: Date.now() + SESSION_MAX_AGE_MS,
+    uid: user?.id || '',
+    email: normalizeEmail(user?.email || ''),
+    role: user?.isAdmin ? 'admin' : 'user',
+    mode: user?.mode || (isSupabaseEnabled(loadConfig()) ? 'supabase' : 'local'),
+    nonce: crypto.randomBytes(8).toString('hex'),
+  };
+  const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+  return payload + '.' + sessionSignature(payload);
 }
 
 function verifySessionToken(token) {
-  if (!token || typeof token !== 'string') return false;
-  const parts = token.split('.');
-  if (parts.length !== 3) return false;
-  const payload = `${parts[0]}.${parts[1]}`;
+  if (!token || typeof token !== 'string') return null;
+  const idx = token.lastIndexOf('.');
+  if (idx <= 0) return null;
+  const payload = token.slice(0, idx);
+  const sig = token.slice(idx + 1);
   const expected = sessionSignature(payload);
-  const a = Buffer.from(parts[2], 'utf8');
+  const a = Buffer.from(sig, 'utf8');
   const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
-  const exp = Number(parts[0]);
-  return Number.isFinite(exp) && exp > Date.now();
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!Number.isFinite(data.exp) || data.exp <= Date.now()) return null;
+    return data;
+  } catch {
+    // legacy token format: "<exp>.<nonce>.<sig>"
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const legacyPayload = parts[0] + '.' + parts[1];
+    if (!APP_PASSWORD_LEGACY) return null;
+    const legacyExpected = crypto.createHmac('sha256', SESSION_SECRET).update(legacyPayload + ':' + sha256(APP_PASSWORD_LEGACY).toString('hex')).digest('base64url');
+    const la = Buffer.from(parts[2], 'utf8');
+    const lb = Buffer.from(legacyExpected, 'utf8');
+    if (la.length !== lb.length || !crypto.timingSafeEqual(la, lb)) return null;
+    const exp = Number(parts[0]);
+    if (!Number.isFinite(exp) || exp <= Date.now()) return null;
+    return { exp, uid: 'legacy', email: '', role: 'admin', mode: 'legacy' };
+  }
 }
 
 function parseCookies(header) {
@@ -140,11 +151,7 @@ function parseCookies(header) {
     const key = chunk.slice(0, idx).trim();
     const val = chunk.slice(idx + 1).trim();
     if (key) {
-      try {
-        out[key] = decodeURIComponent(val);
-      } catch {
-        out[key] = val;
-      }
+      try { out[key] = decodeURIComponent(val); } catch { out[key] = val; }
     }
   }
   return out;
@@ -153,22 +160,90 @@ function parseCookies(header) {
 function setSessionCookie(res, token, secure = false) {
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${Math.floor(SESSION_MAX_AGE_MS / 1000)}${secure ? '; Secure' : ''}`,
+    SESSION_COOKIE + '=' + encodeURIComponent(token) + '; HttpOnly; Path=/; SameSite=Strict; Max-Age=' + Math.floor(SESSION_MAX_AGE_MS / 1000) + (secure ? '; Secure' : ''),
   );
 }
 
 function clearSessionCookie(res, secure = false) {
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0${secure ? '; Secure' : ''}`);
+  res.setHeader('Set-Cookie', SESSION_COOKIE + '=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0' + (secure ? '; Secure' : ''));
 }
 
-function isAuthed(req) {
+function getSession(req) {
   const cookies = parseCookies(req.headers.cookie);
   return verifySessionToken(cookies[SESSION_COOKIE]);
 }
 
-function requireAuth(req, res, next) {
-  if (isAuthed(req)) return next();
-  return res.status(401).json({ error: 'انتهت الجلسة أو أنت غير مصرح بالدخول. سجّل الدخول من جديد.' });
+function isAuthed(req) {
+  return Boolean(getSession(req));
+}
+
+function localUsers() {
+  return loadUsers();
+}
+function saveLocalUsers(users) { saveUsers(users); }
+
+function publicLocalUser(u) {
+  if (!u) return null;
+  return {
+    id: u.id,
+    name: u.name || '',
+    email: u.email || '',
+    phone: u.phone || '',
+    status: u.status || 'pending',
+    isAdmin: Boolean(u.isAdmin),
+    createdAt: u.createdAt || null,
+    approvedAt: u.approvedAt || null,
+  };
+}
+
+function findLocalUserByEmail(email) {
+  const e = normalizeEmail(email);
+  return localUsers().find((u) => normalizeEmail(u.email) === e) || null;
+}
+function findLocalUserById(id) {
+  return localUsers().find((u) => u.id === id) || null;
+}
+
+async function resolveSessionUser(req) {
+  const session = getSession(req);
+  if (!session) return null;
+  if (session.mode === 'legacy') {
+    return { id: 'legacy', name: 'المسؤول', email: '', phone: '', status: 'approved', isAdmin: true, mode: 'legacy' };
+  }
+  const config = loadConfig();
+  if (session.mode === 'supabase' && isSupabaseEnabled(config)) {
+    try {
+      const row = await findUserById(config, session.uid);
+      if (!row) return null;
+      return { ...publicUser(row), mode: 'supabase' };
+    } catch (err) {
+      console.warn('[auth] supabase session resolve failed:', err?.message);
+      return null;
+    }
+  }
+  // local mode
+  const local = findLocalUserById(session.uid);
+  if (!local) return null;
+  return { ...publicLocalUser(local), mode: 'local' };
+}
+
+async function requireAuth(req, res, next) {
+  try {
+    const user = await resolveSessionUser(req);
+    if (!user) return res.status(401).json({ error: 'يجب تسجيل الدخول أولاً.' });
+    if (user.status !== 'approved' && !user.isAdmin) {
+      return res.status(403).json({ error: 'حسابك قيد انتظار مصادقة المسؤول.', code: 'PENDING_APPROVAL', user: { name: user.name, email: user.email, status: user.status } });
+    }
+    req.user = user;
+    return next();
+  } catch (err) {
+    return res.status(401).json({ error: 'تعذر التحقق من الجلسة.' });
+  }
+}
+
+function requireAdmin(req, res, next) {
+  if (req.user?.isAdmin) return next();
+  return res.status(403).json({ error: 'هذه العملية مخصّصة للمسؤول فقط.' });
 }
 
 // Very small in-memory brute-force guard for the login endpoint.
@@ -270,6 +345,13 @@ function publicSettings(config) {
       signature: config.preferences?.signature || '',
       defaultTone: config.preferences?.defaultTone || 'formal',
       autoAnalyze: config.preferences?.autoAnalyze !== false,
+    },
+    supabase: {
+      url: String(config.supabase?.url || ''),
+      hasAnonKey: Boolean(String(config.supabase?.anonKey || '').trim()),
+      anonKeyHint: maskSecret(config.supabase?.anonKey || ''),
+      adminEmail: String(config.supabase?.adminEmail || ''),
+      enabled: isSupabaseEnabled(config),
     },
   };
 }
@@ -470,6 +552,27 @@ function persistRawAttachments(emailId, rawAttachments = []) {
   return out;
 }
 
+function isSuppressedMail(db, mailboxId, rec) {
+  const list = Array.isArray(db.suppressedMailKeys) ? db.suppressedMailKeys : [];
+  if (!list.length) return false;
+  const msg = normalizeMsgId(rec.messageId);
+  const uidKey = rec.uid ? `uid:${mailboxId}:${rec.uid}` : '';
+  return list.includes(msg) || (uidKey && list.includes(uidKey));
+}
+
+function suppressMailRecord(db, email) {
+  if (!Array.isArray(db.suppressedMailKeys)) db.suppressedMailKeys = [];
+  const keys = [];
+  const msg = normalizeMsgId(email.messageId);
+  if (msg) keys.push(msg);
+  if (email.mailboxId && email.gmailUid) keys.push(`uid:${email.mailboxId}:${email.gmailUid}`);
+  for (const k of keys) {
+    if (k && !db.suppressedMailKeys.includes(k)) db.suppressedMailKeys.push(k);
+  }
+  // keep bounded
+  if (db.suppressedMailKeys.length > 5000) db.suppressedMailKeys = db.suppressedMailKeys.slice(-4000);
+}
+
 async function ingestGmailRecords(mailbox, records, lastUid) {
   const db = loadDb();
   const existingByMsg = new Map();
@@ -503,6 +606,7 @@ async function ingestGmailRecords(mailbox, records, lastUid) {
   for (const rec of candidates) {
     const msgKey = normalizeMsgId(rec.messageId);
     if (existingByMsg.has(msgKey) || existingByUid.has(rec.uid)) continue;
+    if (isSuppressedMail(db, mailbox.id, rec)) continue;
 
     const id = newId('mail');
     const date = rec.date || nowIso();
@@ -691,22 +795,237 @@ app.get('/api/health', (req, res) => {
 
 /* ---------------------------------- Auth --------------------------------- */
 
-app.post('/api/auth/login', (req, res) => {
+/* ---------------------------------- Auth --------------------------------- */
+
+function safeUserPayload(user) {
+  return {
+    id: user.id,
+    name: user.name || '',
+    email: user.email || '',
+    phone: user.phone || '',
+    status: user.status || 'pending',
+    isAdmin: Boolean(user.isAdmin),
+    mode: user.mode || 'local',
+  };
+}
+
+function applyProfileToConfig(user) {
+  try {
+    const config = loadConfig();
+    let changed = false;
+    if (user?.phone && !String(config.whatsapp?.phone || '').trim()) {
+      config.whatsapp = { ...(config.whatsapp || {}), phone: String(user.phone).trim() };
+      changed = true;
+    }
+    if (changed) saveConfig();
+  } catch {}
+}
+
+app.get('/api/auth/state', async (req, res) => {
+  const config = loadConfig();
+  const supa = getSupabaseConfig(config);
+  const local = localUsers();
+  res.json({
+    ok: true,
+    mode: supa.enabled ? 'supabase' : 'local',
+    supabaseEnabled: supa.enabled,
+    hasLocalUsers: local.length > 0,
+    needsSetup: !supa.enabled && local.length === 0,
+  });
+});
+
+app.post('/api/auth/register', async (req, res) => {
   const ip = req.ip || req.socket.remoteAddress || 'local';
   if (loginBlocked(ip)) {
-    return res.status(429).json({ error: 'محاولات دخول كثيرة غير صحيحة. انتظر بضع دقائق ثم أعد المحاولة.' });
+    return res.status(429).json({ error: 'محاولات كثيرة. انتظر بضع دقائق ثم أعد المحاولة.' });
   }
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  const a = sha256(password);
-  const b = sha256(APP_PASSWORD);
-  const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
-  if (!ok) {
-    recordLoginFailure(ip);
-    return res.status(401).json({ error: 'كلمة المرور غير صحيحة. تحقق منها ثم أعد المحاولة.' });
+  const name = String(req.body?.name || '').trim().slice(0, 120);
+  const email = normalizeEmail(req.body?.email);
+  const phone = normalizePhone(req.body?.phone).slice(0, 40);
+  const password = String(req.body?.password || '');
+  if (name.length < 2) return res.status(400).json({ error: 'الاسم مطلوب.' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'البريد الإلكتروني غير صالح.' });
+  if (phone.length < 8) return res.status(400).json({ error: 'رقم الواتساب غير صالح.' });
+  if (password.length < 8) return res.status(400).json({ error: 'كلمة المرور يجب أن تكون 8 أحرف على الأقل.' });
+
+  const config = loadConfig();
+  const supa = getSupabaseConfig(config);
+
+  try {
+    if (supa.enabled) {
+      const existing = await findUserByEmail(config, email);
+      if (existing) return res.status(409).json({ error: 'هذا البريد مسجّل بالفعل. سجّل الدخول.' });
+      const row = await createUser(config, { name, email, phone, password });
+      const user = { ...publicUser(row), mode: 'supabase' };
+      // If admin (auto-approved) log in immediately, else pending.
+      if (user.status === 'approved') {
+        setSessionCookie(res, createSessionToken(user), req.secure);
+        applyProfileToConfig(user);
+        return res.json({ ok: true, pending: false, user: safeUserPayload(user) });
+      }
+      return res.json({ ok: true, pending: true, user: safeUserPayload(user) });
+    }
+
+    // Local mode
+    const users = localUsers();
+    if (users.find((u) => normalizeEmail(u.email) === email)) {
+      return res.status(409).json({ error: 'هذا البريد مسجّل بالفعل. سجّل الدخول.' });
+    }
+    const isFirst = users.length === 0;
+    const user = {
+      id: newId('usr'),
+      name,
+      email,
+      phone,
+      passwordHash: makePasswordHash(password),
+      status: isFirst ? 'approved' : 'pending',
+      isAdmin: isFirst,
+      createdAt: nowIso(),
+      approvedAt: isFirst ? nowIso() : null,
+    };
+    users.push(user);
+    saveLocalUsers(users);
+    const pub = { ...publicLocalUser(user), mode: 'local' };
+    if (pub.status === 'approved') {
+      setSessionCookie(res, createSessionToken(pub), req.secure);
+      applyProfileToConfig(pub);
+      return res.json({ ok: true, pending: false, user: safeUserPayload(pub) });
+    }
+    return res.json({ ok: true, pending: true, user: safeUserPayload(pub) });
+  } catch (err) {
+    console.error('[auth] register failed:', err);
+    return res.status(500).json({ error: err?.message || 'تعذر إنشاء الحساب.' });
   }
-  loginAttempts.delete(ip);
-  setSessionCookie(res, createSessionToken(), req.secure);
-  return res.json({ ok: true });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'local';
+  if (loginBlocked(ip)) {
+    return res.status(429).json({ error: 'محاولات كثيرة. انتظر بضع دقائق ثم أعد المحاولة.' });
+  }
+  const email = normalizeEmail(req.body?.email);
+  const password = String(req.body?.password || '');
+  if (!email || !password) return res.status(400).json({ error: 'أدخل البريد الإلكتروني وكلمة المرور.' });
+
+  const config = loadConfig();
+  const supa = getSupabaseConfig(config);
+  try {
+    let user = null;
+    if (supa.enabled) {
+      const row = await findUserByEmail(config, email);
+      if (!row || !verifySupabasePassword(password, row.password_hash)) {
+        recordLoginFailure(ip);
+        return res.status(401).json({ error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' });
+      }
+      user = { ...publicUser(row), mode: 'supabase' };
+    } else {
+      const local = findLocalUserByEmail(email);
+      if (!local || !verifySupabasePassword(password, local.passwordHash)) {
+        // legacy fallback: single-password mode if there are no local users and password.txt/env existed
+        const legacy = APP_PASSWORD_LEGACY;
+        const users = localUsers();
+        if (!users.length && legacy) {
+          const a = sha256(password);
+          const b = sha256(legacy);
+          if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+            // auto-create legacy admin
+            const admin = {
+              id: newId('usr'),
+              name: 'المسؤول',
+              email: email || 'admin@local',
+              phone: '',
+              passwordHash: makePasswordHash(password),
+              status: 'approved',
+              isAdmin: true,
+              createdAt: nowIso(),
+              approvedAt: nowIso(),
+            };
+            saveLocalUsers([admin]);
+            const pub = { ...publicLocalUser(admin), mode: 'local' };
+            setSessionCookie(res, createSessionToken(pub), req.secure);
+            return res.json({ ok: true, user: safeUserPayload(pub) });
+          }
+        }
+        recordLoginFailure(ip);
+        return res.status(401).json({ error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' });
+      }
+      user = { ...publicLocalUser(local), mode: 'local' };
+    }
+
+    if (user.status !== 'approved') {
+      return res.status(403).json({ error: 'حسابك قيد انتظار مصادقة المسؤول.', code: 'PENDING_APPROVAL', user: safeUserPayload(user) });
+    }
+
+    loginAttempts.delete(ip);
+    setSessionCookie(res, createSessionToken(user), req.secure);
+    applyProfileToConfig(user);
+    return res.json({ ok: true, user: safeUserPayload(user) });
+  } catch (err) {
+    console.error('[auth] login failed:', err);
+    return res.status(500).json({ error: err?.message || 'تعذر تسجيل الدخول.' });
+  }
+});
+
+app.get('/api/auth/google', async (req, res) => {
+  const config = loadConfig();
+  const supa = getSupabaseConfig(config);
+  if (!supa.enabled) return res.status(400).json({ error: 'فعّل Supabase أولاً لاستخدام تسجيل الدخول عبر Google.' });
+  const redirectTo = 'http://127.0.0.1:' + PORT + '/api/auth/callback';
+  const url = supa.url + '/auth/v1/authorize?provider=google&redirect_to=' + encodeURIComponent(redirectTo);
+  return res.json({ ok: true, url });
+});
+
+app.get('/api/auth/callback', async (req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.end(`<!doctype html><html><body><p>جارٍ إكمال تسجيل الدخول...</p><script>
+    const hash = location.hash.startsWith('#') ? location.hash.slice(1) : '';
+    const p = new URLSearchParams(hash);
+    const token = p.get('access_token');
+    const err = p.get('error_description') || p.get('error');
+    if (err) { document.body.innerText = 'فشل تسجيل الدخول: ' + err; }
+    else if (!token) { document.body.innerText = 'لم يتم استلام رمز الدخول.'; }
+    else { location.replace('/api/auth/callback/complete?access_token=' + encodeURIComponent(token)); }
+  </script></body></html>`);
+});
+
+app.get('/api/auth/callback/complete', async (req, res) => {
+  const config = loadConfig();
+  const supa = getSupabaseConfig(config);
+  if (!supa.enabled) return res.status(400).send('Supabase غير مفعّل');
+  const accessToken = String(req.query.access_token || '');
+  if (!accessToken) return res.status(400).send('access_token مفقود');
+  try {
+    const ures = await fetch(supa.url + '/auth/v1/user', { headers: { apikey: supa.anonKey, Authorization: 'Bearer ' + accessToken } });
+    const udata = await ures.json().catch(() => null);
+    if (!ures.ok || !udata?.email) return res.status(401).send('تعذر قراءة حساب Google.');
+    const email = normalizeEmail(udata.email);
+    const name = String(udata.user_metadata?.full_name || udata.user_metadata?.name || email.split('@')[0]).slice(0, 120);
+    const phone = normalizePhone(udata.user_metadata?.phone || '');
+    let row = await findUserByEmail(config, email);
+    if (!row) {
+      const adminEmail = supa.adminEmail;
+      const isAdmin = Boolean(adminEmail && email === adminEmail);
+      const created = await fetch(supa.url + '/rest/v1/app_users', {
+        method: 'POST',
+        headers: { apikey: supa.anonKey, Authorization: 'Bearer ' + supa.anonKey, 'Content-Type': 'application/json', Prefer: 'return=representation' },
+        body: JSON.stringify({ name, email, phone, password_hash: '', status: isAdmin ? 'approved' : 'pending', is_admin: isAdmin, approved_at: isAdmin ? new Date().toISOString() : null, auth_provider: 'google' }),
+      });
+      const cdata = await created.json().catch(() => null);
+      row = Array.isArray(cdata) ? cdata[0] : cdata;
+      if (!created.ok) throw new Error((cdata && (cdata.message || cdata.error)) || 'تعذر إنشاء الحساب.');
+    }
+    const user = { ...publicUser(row), mode: 'supabase' };
+    if (user.status !== 'approved') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.end('<!doctype html><html><body style="font-family:Tahoma,Arial;direction:rtl;padding:40px"><h2>تم استلام حسابك</h2><p>حسابك (' + email + ') في انتظار مصادقة المسؤول. يمكنك إغلاق هذه النافذة والعودة للتطبيق ثم تسجيل الدخول بعد المصادقة.</p></body></html>');
+    }
+    setSessionCookie(res, createSessionToken(user), req.secure || false);
+    applyProfileToConfig(user);
+    return res.redirect('/');
+  } catch (err) {
+    console.error('[auth] google callback failed:', err);
+    res.status(500).send(String(err?.message || err));
+  }
 });
 
 app.post('/api/auth/logout', (req, res) => {
@@ -714,8 +1033,86 @@ app.post('/api/auth/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/auth/me', requireAuth, (req, res) => {
-  res.json({ ok: true });
+app.get('/api/auth/me', async (req, res) => {
+  const user = await resolveSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'غير مسجل الدخول.' });
+  if (user.status !== 'approved' && !user.isAdmin) {
+    return res.status(403).json({ error: 'حسابك قيد انتظار مصادقة المسؤول.', code: 'PENDING_APPROVAL', user: safeUserPayload(user) });
+  }
+  res.json({ ok: true, user: safeUserPayload(user) });
+});
+
+/* ------------------------------ Admin users ------------------------------ */
+
+app.get('/api/admin/users', requireAuth, requireAdmin, async (req, res) => {
+  const config = loadConfig();
+  const supa = getSupabaseConfig(config);
+  try {
+    if (supa.enabled) {
+      const rows = await listUsers(config);
+      return res.json({ users: rows.map(publicUser), mode: 'supabase' });
+    }
+    const users = localUsers().map(publicLocalUser);
+    return res.json({ users, mode: 'local' });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || 'تعذر جلب المستخدمين.' });
+  }
+});
+
+app.post('/api/admin/users/:id/approve', requireAuth, requireAdmin, async (req, res) => {
+  const config = loadConfig();
+  const supa = getSupabaseConfig(config);
+  try {
+    if (supa.enabled) {
+      const row = await setUserStatus(config, req.params.id, 'approved');
+      return res.json({ ok: true, user: publicUser(row) });
+    }
+    const users = localUsers();
+    const u = users.find((x) => x.id === req.params.id);
+    if (!u) return res.status(404).json({ error: 'المستخدم غير موجود.' });
+    u.status = 'approved';
+    u.approvedAt = nowIso();
+    saveLocalUsers(users);
+    return res.json({ ok: true, user: publicLocalUser(u) });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || 'تعذر المصادقة على المستخدم.' });
+  }
+});
+
+app.post('/api/admin/users/:id/reject', requireAuth, requireAdmin, async (req, res) => {
+  const config = loadConfig();
+  const supa = getSupabaseConfig(config);
+  try {
+    if (supa.enabled) {
+      const row = await setUserStatus(config, req.params.id, 'rejected');
+      return res.json({ ok: true, user: publicUser(row) });
+    }
+    const users = localUsers();
+    const u = users.find((x) => x.id === req.params.id);
+    if (!u) return res.status(404).json({ error: 'المستخدم غير موجود.' });
+    u.status = 'rejected';
+    u.approvedAt = null;
+    saveLocalUsers(users);
+    return res.json({ ok: true, user: publicLocalUser(u) });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || 'تعذر تحديث حالة المستخدم.' });
+  }
+});
+
+app.delete('/api/admin/users/:id', requireAuth, requireAdmin, async (req, res) => {
+  const config = loadConfig();
+  const supa = getSupabaseConfig(config);
+  try {
+    if (supa.enabled) {
+      await deleteUser(config, req.params.id);
+      return res.json({ ok: true });
+    }
+    const users = localUsers().filter((x) => x.id !== req.params.id);
+    saveLocalUsers(users);
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || 'تعذر حذف المستخدم.' });
+  }
 });
 
 /* -------------------------------- Bootstrap ------------------------------ */
@@ -731,6 +1128,7 @@ app.get('/api/bootstrap', requireAuth, (req, res) => {
     providerCatalog: providerCatalog(),
     sync: buildSyncStatus(),
     notifications: recentNotifications(),
+    currentUser: safeUserPayload(req.user),
     meta: {
       categoryLabels: CATEGORY_LABELS,
       priorityLabels: PRIORITY_LABELS,
@@ -802,6 +1200,18 @@ app.patch('/api/emails/:id', requireAuth, async (req, res) => {
     }
   }
   res.json({ email: freshEmail, whatsapp });
+});
+
+app.delete('/api/emails/:id', requireAuth, (req, res) => {
+  const db = loadDb();
+  const idx = db.emails.findIndex((e) => e.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'الرسالة غير موجودة.' });
+  const [email] = db.emails.splice(idx, 1);
+  suppressMailRecord(db, email);
+  // Also remove from notifications/archive references are not required; keep archive.
+  db.notifications = (db.notifications || []).filter((n) => n.emailId !== email.id);
+  saveDb();
+  res.json({ ok: true, id: email.id });
 });
 
 app.post('/api/emails/:id/analyze', requireAuth, async (req, res) => {
@@ -1195,6 +1605,22 @@ app.delete('/api/archive/:id', requireAuth, (req, res) => {
 
 app.get('/api/settings', requireAuth, (req, res) => {
   res.json({ settings: publicSettings(loadConfig()), providerCatalog: providerCatalog() });
+});
+
+app.put('/api/settings/supabase', requireAuth, requireAdmin, (req, res) => {
+  const config = loadConfig();
+  const body = req.body || {};
+  const next = { ...(config.supabase || { url: '', anonKey: '', adminEmail: '' }) };
+  if (body.url !== undefined) next.url = String(body.url || '').trim().replace(//+$/, '');
+  if (body.anonKey !== undefined) {
+    const v = String(body.anonKey || '').trim();
+    if (v && v !== '__KEEP__') next.anonKey = v;
+    if (v === '') next.anonKey = '';
+  }
+  if (body.adminEmail !== undefined) next.adminEmail = normalizeEmail(body.adminEmail);
+  config.supabase = next;
+  saveConfig();
+  res.json({ ok: true, settings: publicSettings(config) });
 });
 
 app.put('/api/settings/preferences', requireAuth, (req, res) => {

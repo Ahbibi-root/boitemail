@@ -71,10 +71,19 @@ function jsonBody(payload: Json): RequestInit {
 /* ---------------------------------- auth ---------------------------------- */
 
 export const api = {
-  login: (password: string) =>
-    request<{ ok: boolean }>('/api/auth/login', jsonBody({ password }), { silent401: true }),
+  authState: () => request<{ ok: boolean; mode: 'supabase' | 'local'; supabaseEnabled: boolean; hasLocalUsers: boolean; needsSetup: boolean }>('/api/auth/state', {}, { silent401: true }),
+  register: (payload: { name: string; email: string; phone: string; password: string }) =>
+    request<{ ok: boolean; pending: boolean; user: any }>('/api/auth/register', jsonBody(payload)),
+  login: (payload: { email: string; password: string }) =>
+    request<{ ok: boolean; user?: any; code?: string }>('/api/auth/login', jsonBody(payload), { silent401: true }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  me: () => request<{ ok: boolean }>('/api/auth/me', {}, { silent401: true }),
+  me: () => request<{ ok: boolean; user: any }>('/api/auth/me', {}, { silent401: true }),
+  adminUsers: () => request<{ users: any[]; mode: string }>('/api/admin/users'),
+  adminApproveUser: (id: string) => request<{ ok: boolean; user: any }>(`/api/admin/users/${encodeURIComponent(id)}/approve`, { method: 'POST' }),
+  adminRejectUser: (id: string) => request<{ ok: boolean; user: any }>(`/api/admin/users/${encodeURIComponent(id)}/reject`, { method: 'POST' }),
+  adminDeleteUser: (id: string) => request<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  saveSupabaseSettings: (payload: { url?: string; anonKey?: string; adminEmail?: string }) =>
+    request<{ ok: boolean; settings: Settings }>('/api/settings/supabase', { method: 'PUT', body: JSON.stringify(payload) }),
 
   bootstrap: () => request<BootstrapData>('/api/bootstrap'),
 
@@ -119,6 +128,9 @@ export const api = {
 
   notifyEmail: (id: string, force = true) =>
     request<NotifyResult>(`/api/emails/${encodeURIComponent(id)}/notify`, jsonBody({ force })),
+
+  deleteEmail: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/api/emails/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   attachmentUrl: (emailId: string, attachmentId: string, download = false) =>
     `/api/emails/${encodeURIComponent(emailId)}/attachments/${encodeURIComponent(attachmentId)}/content${download ? '?download=1' : ''}`,

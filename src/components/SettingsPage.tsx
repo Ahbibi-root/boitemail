@@ -29,6 +29,10 @@ import {
   TestTube2,
   Trash2,
   Unplug,
+  Users,
+  UserCheck,
+  UserX,
+  Shield,
   Variable,
   X,
 } from 'lucide-react';
@@ -45,17 +49,19 @@ import {
 } from '../constants';
 import { cn, formatDateTime, formatRelative, truncate } from '../utils';
 
-type TabId = 'mailboxes' | 'whatsapp' | 'ai' | 'preferences';
+type TabId = 'mailboxes' | 'whatsapp' | 'ai' | 'preferences' | 'users';
 
 const TABS: Array<{ id: TabId; label: string; icon: typeof Mail }> = [
   { id: 'mailboxes', label: 'علب Gmail', icon: Mail },
   { id: 'whatsapp', label: 'إشعارات واتساب', icon: MessageCircle },
   { id: 'ai', label: 'الذكاء الاصطناعي', icon: Bot },
   { id: 'preferences', label: 'التفضيلات', icon: SlidersHorizontal },
+  { id: 'users', label: 'المستخدمون', icon: Users },
 ];
 
+
 export function SettingsPage() {
-  const { settings, setSettings, setNotifications, toast, mergeNotifications } = useApp();
+  const { settings, setSettings, setNotifications, toast, mergeNotifications, currentUser } = useApp();
   const [tab, setTab] = useState<TabId>('mailboxes');
 
   return (
@@ -70,7 +76,7 @@ export function SettingsPage() {
 
       <div className="settings-layout">
         <nav className="settings-nav card" aria-label="أقسام الإعدادات">
-          {TABS.map(({ id, label, icon: Icon }) => (
+          {TABS.filter(({id}) => id !== 'users' || currentUser?.isAdmin).map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"
@@ -97,6 +103,7 @@ export function SettingsPage() {
           )}
           {tab === 'ai' && <AiSection settings={settings} setSettings={setSettings} toast={toast} />}
             {tab === 'preferences' && <PreferencesSection settings={settings} setSettings={setSettings} toast={toast} />}
+          {tab === 'users' && currentUser?.isAdmin && <AdminUsersSection settings={settings} setSettings={setSettings} toast={toast} currentUser={currentUser} />}
         </div>
       </div>
     </div>
@@ -1062,6 +1069,93 @@ function PreferencesSection({ settings, setSettings, toast }: MailboxesProps) {
             </button>
           </div>
         </form>
+      </div>
+    </div>
+  );
+}
+
+
+function AdminUsersSection({ settings, setSettings, toast, currentUser }: { settings: any; setSettings: any; toast: any; currentUser: any }) {
+  const [users, setUsers] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [savingSupabase, setSavingSupabase] = useState(false);
+  const [url, setUrl] = useState(settings.supabase?.url || '');
+  const [anonKey, setAnonKey] = useState('');
+  const [adminEmail, setAdminEmail] = useState(settings.supabase?.adminEmail || currentUser?.email || '');
+
+  const load = async () => {
+    setLoading(true);
+    try { const res = await api.adminUsers(); setUsers(res.users || []); }
+    catch (e: any) { toast(e?.message || 'تعذر جلب المستخدمين.', 'error'); }
+    finally { setLoading(false); }
+  };
+  useEffect(() => { void load(); }, []);
+
+  const saveSupabase = async () => {
+    setSavingSupabase(true);
+    try {
+      const res = await api.saveSupabaseSettings({ url, anonKey: anonKey || undefined, adminEmail });
+      setSettings(res.settings);
+      setAnonKey('');
+      toast('تم حفظ إعدادات Supabase.', 'success');
+    } catch (e: any) { toast(e?.message || 'تعذر الحفظ.', 'error'); }
+    finally { setSavingSupabase(false); }
+  };
+
+  const act = async (id: string, kind: 'approve'|'reject'|'delete') => {
+    try {
+      if (kind === 'approve') await api.adminApproveUser(id);
+      else if (kind === 'reject') await api.adminRejectUser(id);
+      else await api.adminDeleteUser(id);
+      await load();
+      toast(kind === 'approve' ? 'تمت المصادقة على المستخدم.' : kind === 'reject' ? 'تم رفض المستخدم.' : 'تم حذف المستخدم.', 'success');
+    } catch (e: any) { toast(e?.message || 'تعذرت العملية.', 'error'); }
+  };
+
+  return (
+    <div className="card settings-section-card" style={{display:'grid', gap:16}}>
+      <div className="card-head">
+        <div>
+          <h3 className="card-title"><Shield size={18} /> المستخدمون والمصادقة</h3>
+          <p className="card-sub">أنت المسؤول. يمكنك مصادقة المستخدمين الجدد أو تعليقهم.</p>
+        </div>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load()} disabled={loading}>{loading ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />} تحديث</button>
+      </div>
+
+      <div style={{overflowX:'auto'}}>
+        <table style={{width:'100%', borderCollapse:'collapse', fontSize:14}}>
+          <thead><tr style={{textAlign:'right', borderBottom:'1px solid var(--line,#e5e7eb)'}}>
+            <th style={{padding:'8px'}}>الاسم</th><th>البريد</th><th>واتساب</th><th>الحالة</th><th>إجراء</th>
+          </tr></thead>
+          <tbody>
+            {users.length === 0 && <tr><td colSpan={5} style={{padding:12,color:'#6b7280'}}>لا يوجد مستخدمون بعد.</td></tr>}
+            {users.map((u) => (
+              <tr key={u.id} style={{borderBottom:'1px solid #f0f0f0'}}>
+                <td style={{padding:'8px'}}>{u.name || '—'} {u.isAdmin && <span className="tag" style={{marginInlineStart:6}}>مسؤول</span>}</td>
+                <td dir="ltr" style={{textAlign:'right'}}>{u.email}</td>
+                <td dir="ltr" style={{textAlign:'right'}}>{u.phone || '—'}</td>
+                <td>{u.status === 'approved' ? 'مصادق' : u.status === 'rejected' ? 'مرفوض' : 'بانتظار المصادقة'}</td>
+                <td style={{display:'flex',gap:6,padding:'6px 0'}}>
+                  {u.status !== 'approved' && <button type="button" className="btn btn-primary btn-sm" onClick={() => void act(u.id,'approve')}><UserCheck size={14} /> مصادقة</button>}
+                  {u.status !== 'rejected' && !u.isAdmin && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void act(u.id,'reject')}><UserX size={14} /> رفض</button>}
+                  {!u.isAdmin && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void act(u.id,'delete')}><Trash2 size={14} /> حذف</button>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <div style={{borderTop:'1px solid var(--line,#e5e7eb)', paddingTop:16}}>
+        <h4 style={{margin:'0 0 8px'}}><Shield size={16} /> ربط Supabase (للمصادقة المركزية)</h4>
+        <p className="card-sub" style={{marginBottom:10}}>اختياري: عند ضبطه، تُسجَّل الحسابات وتتم المصادقة مركزياً عبر Supabase. اتركه فارغاً للعمل المحلي فقط.</p>
+        <div className="field"><label>Supabase URL</label><input dir="ltr" value={url} onChange={(e)=>setUrl(e.target.value)} placeholder="https://xxxx.supabase.co" /></div>
+        <div className="field" style={{marginTop:8}}><label>Supabase Anon Key</label><input dir="ltr" type="password" value={anonKey} onChange={(e)=>setAnonKey(e.target.value)} placeholder={settings.supabase?.hasAnonKey ? 'مفتاح محفوظ (اتركه فارغاً للإبقاء عليه)' : 'anon key'} /></div>
+        <div className="field" style={{marginTop:8}}><label>بريد المسؤول (للموافقة التلقائية)</label><input dir="ltr" value={adminEmail} onChange={(e)=>setAdminEmail(e.target.value)} placeholder="admin@example.com" /></div>
+        <div style={{marginTop:10, display:'flex', gap:8, alignItems:'center'}}>
+          <button type="button" className="btn btn-primary" onClick={() => void saveSupabase()} disabled={savingSupabase}>{savingSupabase ? <Loader2 size={15} className="spin" /> : <Save size={15} />} حفظ إعدادات Supabase</button>
+          <span style={{fontSize:12,color:'#6b7280'}}>{settings.supabase?.enabled ? 'مفعّل' : 'غير مفعّل (وضع محلي)'}</span>
+        </div>
       </div>
     </div>
   );

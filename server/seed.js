@@ -814,5 +814,6 @@ export function buildSeedDb() {
     },
   ];
 
-  return { emails, templates, archive, meta: { seededAt: iso(now), version: 1 } };
+  // Clean build: no demo emails/archive/personal data. Templates are kept.
+  return { emails: [], templates, archive: [], meta: { seededAt: iso(now), version: 1 } };
 }

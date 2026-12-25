@@ -80,6 +80,7 @@ function AuthedApp({ onLogout }: { onLogout: () => void }) {
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [meta, setMeta] = useState<MetaInfo | null>(null);
+  const [currentUser, setCurrentUser] = useState<any>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [ready, setReady] = useState(false);
   const toastIdRef = useRef(1);
@@ -202,6 +203,7 @@ function AuthedApp({ onLogout }: { onLogout: () => void }) {
       sync,
       notifications,
       meta,
+      currentUser,
       setEmails,
       setTemplates,
       setArchive,

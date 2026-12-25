@@ -11,3 +11,5 @@ tools/cloudflared.exe
 # Local runtime data: mailbox config + credentials, email DB, attachments, WhatsApp session, session secret
 server/data/
 
+
+dist/

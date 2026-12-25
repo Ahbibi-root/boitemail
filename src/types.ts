@@ -167,6 +167,24 @@ export interface Preferences {
   autoAnalyze: boolean;
 }
 
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  status: 'pending' | 'approved' | 'rejected' | string;
+  isAdmin: boolean;
+  mode?: string;
+}
+
+export interface SupabaseSettings {
+  url: string;
+  hasAnonKey: boolean;
+  anonKeyHint: string;
+  adminEmail: string;
+  enabled: boolean;
+}
+
 export interface Settings {
   mailboxes: MailboxSettings[];
   ai: {
@@ -265,6 +283,7 @@ export interface BootstrapData {
   providerCatalog: ProviderCatalogItem[];
   sync: SyncStatus;
   notifications: NotificationItem[];
+  currentUser?: AuthUser;
   meta: MetaInfo;
 }
 

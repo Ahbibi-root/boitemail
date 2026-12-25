@@ -24,6 +24,7 @@ export interface AppContextValue {
   sync: SyncStatus;
   notifications: NotificationItem[];
   meta: MetaInfo;
+  currentUser: any;
   setEmails: Dispatch<SetStateAction<Email[]>>;
   setTemplates: Dispatch<SetStateAction<Template[]>>;
   setArchive: Dispatch<SetStateAction<ArchiveItem[]>>;

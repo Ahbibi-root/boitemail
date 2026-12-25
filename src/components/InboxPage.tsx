@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle, ArrowLeft, BellRing, Building2, CalendarClock, Check, CheckCheck,
   ChevronLeft, ChevronRight, Clock, FileText, Inbox, Loader2, Mail, MailOpen,
-  Paperclip, RefreshCw, Reply, Search, Send, Sparkles, X,
+  Paperclip, RefreshCw, Reply, Search, Send, Sparkles, Trash2, X,
 } from 'lucide-react';
 import { api } from '../api';
 import { useApp } from '../AppContext';
@@ -93,6 +93,7 @@ export function InboxPage() {
   const patchDeadline = async (email: Email, v: string) => { const deadline = v ? new Date(`${v}T09:00:00`).toISOString() : null; patchLocal(email.id, (e) => ({ ...e, deadline })); try { const res = await api.patchEmail(email.id, { deadline }); patchLocal(email.id, () => res.email); } catch { toast('تعذر تحديث المهلة.', 'error'); } };
   const analyzeEmail = async (email: Email) => { setBusyFor(email.id, 'analyze'); try { const res = await api.analyzeEmail(email.id); patchLocal(email.id, () => res.email); toast(res.warning || 'تم تحديث تحليل الرسالة.', res.warning ? 'warning' : 'success'); } catch (err) { toast(err instanceof Error ? err.message : 'تعذر تحليل الرسالة.', 'error'); } finally { setBusyFor(email.id, null); } };
   const notifyWhatsApp = async (email: Email) => { setBusyFor(email.id, 'wa'); try { const res = await api.notifyEmail(email.id, true); patchLocal(email.id, () => res.email); setSettings(res.settings); mergeNotifications(res.notifications); toast(res.message, res.ok ? 'success' : 'warning'); } catch (err) { toast(err instanceof Error ? err.message : 'تعذر إرسال إشعار واتساب.', 'error'); } finally { setBusyFor(email.id, null); } };
+  const deleteEmail = async (email: Email) => { const ok = window.confirm('حذف هذه الرسالة من الواجهة؟ لن تُحذف من Gmail ولن تتم مزامنتها مرة أخرى.'); if (!ok) return; setBusyFor(email.id, 'delete'); try { await api.deleteEmail(email.id); setEmails((list) => list.filter((e) => e.id !== email.id)); setSelectedId((id) => (id === email.id ? null : id)); toast('تم حذف الرسالة من الواجهة.', 'success'); } catch (err) { toast(err instanceof Error ? err.message : 'تعذر حذف الرسالة.', 'error'); } finally { setBusyFor(email.id, null); } };
   const syncNow = async () => {
     setSyncing(true);
     try {
@@ -202,6 +203,7 @@ export function InboxPage() {
               onDeadline={(v) => void patchDeadline(selectedEmail, v)}
               onAnalyze={() => void analyzeEmail(selectedEmail)}
               onNotify={() => void notifyWhatsApp(selectedEmail)}
+              onDelete={() => void deleteEmail(selectedEmail)}
               onCompose={(templateId = null) => setComposer({ emailId: selectedEmail.id, templateId })}
               onPreviewAttachment={(attachmentId) => setAttachmentModal({ emailId: selectedEmail.id, attachmentId })}
               onPrev={() => moveSelection(-1)}
@@ -253,13 +255,14 @@ interface DetailProps {
   onDeadline: (v: string) => void;
   onAnalyze: () => void;
   onNotify: () => void;
+  onDelete: () => void;
   onCompose: (templateId?: string | null) => void;
   onPreviewAttachment: (attachmentId: string) => void;
   onPrev: () => void;
   onNext: () => void;
 }
 
-function EmailDetail({ email, busy, onClose, onToggleRead, onToggleReplied, onCategory, onPriority, onDeadline, onAnalyze, onNotify, onCompose, onPreviewAttachment, onPrev, onNext }: DetailProps) {
+function EmailDetail({ email, busy, onClose, onToggleRead, onToggleReplied, onCategory, onPriority, onDeadline, onAnalyze, onNotify, onDelete, onCompose, onPreviewAttachment, onPrev, onNext }: DetailProps) {
   const { templates, settings } = useApp();
   const dlTone = deadlineTone(email.deadline);
   const waState = email.whatsapp;
@@ -279,6 +282,7 @@ function EmailDetail({ email, busy, onClose, onToggleRead, onToggleReplied, onCa
         </div>
         <div className="detail-top-actions">
           <button type="button" className="btn btn-ghost btn-sm" onClick={onToggleRead}>{email.isRead ? <MailOpen size={15} /> : <Mail size={15} />} {email.isRead ? 'تعليم كغير مقروءة' : 'تعليم كمقروءة'}</button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onDelete} disabled={busy==='delete'} title="حذف من الواجهة (لن يحذف من Gmail)">{busy==='delete' ? <Loader2 size={15} className="spin" /> : <Trash2 size={15} />} حذف</button>
           <button type="button" className="btn btn-primary btn-sm" onClick={() => onCompose(null)}><Reply size={15} /> صياغة الرد</button>
         </div>
       </div>
