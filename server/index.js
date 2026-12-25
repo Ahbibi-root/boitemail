@@ -1,0 +1,1570 @@
+import express from 'express';
+import { publicWhatsAppSettings, runWhatsAppSweep, maybeNotifyEmail, sendWhatsAppTest, applyWhatsAppSettings } from './whatsapp.js';
+import { publicLinkedStatus, startWhatsAppLinked, logoutWhatsAppLinked, initWhatsAppLinked } from './whatsappLinked.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+import {
+  DATA_DIR,
+  loadDb,
+  saveDb,
+  loadConfig,
+  saveConfig,
+  mailboxDefaults,
+  newId,
+  nowIso,
+} from './store.js';
+import {
+  CATEGORY_IDS,
+  CATEGORY_LABELS,
+  PRIORITY_LABELS,
+  TONE_IDS,
+  PRIORITY_IDS,
+} from './constants.js';
+import {
+  analyzeLocally,
+  summarizeAttachmentLocally,
+  buildLocalDraft,
+  renderTemplate,
+  formatArabicDate,
+  deriveCompany,
+} from './analysis.js';
+import {
+  analyzeWithAI,
+  draftWithAI,
+  summarizeAttachmentWithAI,
+  testProvider,
+  PROVIDER_DEFAULTS,
+} from './ai.js';
+import {
+  testGmailConnection,
+  fetchRecentAndUnread,
+  selectRecordsToImport,
+  sendViaGmail,
+} from './mail.js';
+import {
+  saveAttachmentBuffer,
+  readAttachmentBuffer,
+  attachmentExists,
+  newAttachmentId,
+} from './attachments.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+const DIST_DIR = path.join(ROOT, 'dist');
+const PUBLIC_DIR = path.join(ROOT, 'public');
+
+const PORT = Number(process.env.PORT) || 8787;
+const HOST = process.env.HOST || '127.0.0.1';
+const APP_PASSWORD = process.env.APP_PASSWORD || 'sadiyahya';
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+/* -------------------------------------------------------------------------- */
+/*                                   Auth                                     */
+/* -------------------------------------------------------------------------- */
+
+function sha256(value) {
+  return crypto.createHash('sha256').update(String(value)).digest();
+}
+
+function getSessionSecret() {
+  const file = path.join(DATA_DIR, '.session-secret');
+  try {
+    if (fs.existsSync(file)) {
+      const existing = fs.readFileSync(file, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+  } catch {
+    // regenerate below
+  }
+  const secret = crypto.randomBytes(48).toString('hex');
+  try {
+    fs.writeFileSync(file, secret, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // in-memory secret is still usable for this process
+  }
+  return secret;
+}
+
+const SESSION_SECRET = getSessionSecret();
+const SESSION_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+const SESSION_COOKIE = 'mizan_session';
+
+function sessionSignature(payload) {
+  return crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`${payload}:${sha256(APP_PASSWORD).toString('hex')}`)
+    .digest('hex');
+}
+
+function createSessionToken() {
+  const payload = `${Date.now() + SESSION_MAX_AGE_MS}.${crypto.randomBytes(12).toString('hex')}`;
+  return `${payload}.${sessionSignature(payload)}`;
+}
+
+function verifySessionToken(token) {
+  if (!token || typeof token !== 'string') return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  const payload = `${parts[0]}.${parts[1]}`;
+  const expected = sessionSignature(payload);
+  const a = Buffer.from(parts[2], 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  const exp = Number(parts[0]);
+  return Number.isFinite(exp) && exp > Date.now();
+}
+
+function parseCookies(header) {
+  const out = {};
+  for (const chunk of String(header || '').split(';')) {
+    const idx = chunk.indexOf('=');
+    if (idx === -1) continue;
+    const key = chunk.slice(0, idx).trim();
+    const val = chunk.slice(idx + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function setSessionCookie(res, token) {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${Math.floor(SESSION_MAX_AGE_MS / 1000)}`,
+  );
+}
+
+function clearSessionCookie(res) {
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0`);
+}
+
+function isAuthed(req) {
+  const cookies = parseCookies(req.headers.cookie);
+  return verifySessionToken(cookies[SESSION_COOKIE]);
+}
+
+function requireAuth(req, res, next) {
+  if (isAuthed(req)) return next();
+  return res.status(401).json({ error: 'انتهت الجلسة أو أنت غير مصرح بالدخول. سجّل الدخول من جديد.' });
+}
+
+// Very small in-memory brute-force guard for the login endpoint.
+const loginAttempts = new Map();
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
+
+function loginBlocked(ip) {
+  const rec = loginAttempts.get(ip);
+  if (!rec) return false;
+  if (Date.now() > rec.resetAt) {
+    loginAttempts.delete(ip);
+    return false;
+  }
+  return rec.count >= LOGIN_MAX_ATTEMPTS;
+}
+
+function recordLoginFailure(ip) {
+  const rec = loginAttempts.get(ip);
+  if (!rec || Date.now() > rec.resetAt) {
+    loginAttempts.set(ip, { count: 1, resetAt: Date.now() + LOGIN_WINDOW_MS });
+  } else {
+    rec.count += 1;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            Serializers / helpers                           */
+/* -------------------------------------------------------------------------- */
+
+function maskSecret(secret) {
+  const s = String(secret || '');
+  if (!s) return '';
+  if (s.length <= 8) return '••••••••';
+  return `${s.slice(0, 3)}••••••${s.slice(-4)}`;
+}
+
+function publicAttachment(att) {
+  return {
+    id: att.id,
+    filename: att.filename,
+    size: att.size || 0,
+    contentType: att.contentType || 'application/octet-stream',
+    hasContent: Boolean(att.storedName && attachmentExists(att.storedName)),
+    summary: att.summary || '',
+    summarySource: att.summarySource || null,
+    summaryProvider: att.summaryProvider || null,
+    summarizedAt: att.summarizedAt || null,
+  };
+}
+
+function publicEmail(email) {
+  const { attachments, ...rest } = email;
+  return {
+    ...rest,
+    attachments: (attachments || []).map(publicAttachment),
+    whatsapp: email.whatsapp || null,
+  };
+}
+
+function publicMailbox(mb) {
+  return {
+    id: mb.id,
+    email: mb.email,
+    displayName: mb.displayName || '',
+    hasPassword: Boolean(mb.appPassword),
+    fetchLimit: mb.fetchLimit || 20,
+    autoSyncMin: mb.autoSyncMin ?? 2,
+    verifiedAt: mb.verifiedAt || null,
+    lastSyncAt: mb.lastSyncAt || null,
+    lastAttemptAt: mb.lastAttemptAt || null,
+    lastSyncError: mb.lastSyncError || null,
+    lastAdded: mb.lastAdded || 0,
+    createdAt: mb.createdAt || null,
+    syncing: syncState.runningIds.has(mb.id),
+  };
+}
+
+function publicSettings(config) {
+  const providers = {};
+  for (const [id, def] of Object.entries(PROVIDER_DEFAULTS)) {
+    if (id === 'local') continue;
+    const stored = config.ai.providers?.[id] || {};
+    providers[id] = {
+      model: stored.model || def.defaultModel,
+      baseUrl: stored.baseUrl || '',
+      hasKey: Boolean(stored.apiKey),
+      keyHint: maskSecret(stored.apiKey),
+    };
+  }
+  return {
+    mailboxes: (config.mailboxes || []).map(publicMailbox),
+    ai: {
+      activeProvider: config.ai.activeProvider || 'local',
+      providers,
+    },
+    whatsapp: publicWhatsAppSettings(config.whatsapp),
+    preferences: {
+      signature: config.preferences?.signature || '',
+      defaultTone: config.preferences?.defaultTone || 'formal',
+      autoAnalyze: config.preferences?.autoAnalyze !== false,
+    },
+  };
+}
+
+function recentNotifications(limit = 40) {
+  const db = loadDb();
+  return (db.notifications || []).slice(-limit).reverse();
+}
+
+function providerCatalog() {
+  return Object.values(PROVIDER_DEFAULTS).map((def) => ({
+    id: def.id,
+    name: def.name,
+    nameEn: def.nameEn,
+    kind: def.kind,
+    free: def.free,
+    needsKey: def.needsKey,
+    defaultModel: def.defaultModel,
+    models: def.models,
+    defaultBaseUrl: def.baseUrl,
+    description: def.description,
+    note: def.note,
+    keyUrl: def.keyUrl,
+  }));
+}
+
+function sortedEmails() {
+  return loadDb()
+    .emails.slice()
+    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+    .map(publicEmail);
+}
+
+function sortedArchive() {
+  return loadDb()
+    .archive.slice()
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function isValidEmail(value) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value || '').trim());
+}
+
+function normalizeMsgId(id) {
+  return String(id || '').trim().toLowerCase();
+}
+
+function validateAiBaseUrl(baseUrl) {
+  if (!baseUrl) return '';
+  let url;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new Error('عنوان الخدمة (Base URL) غير صالح.');
+  }
+  const localHosts = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    throw new Error('عنوان الخدمة يجب أن يبدأ بـ https:// (أو http:// لمزود محلي).');
+  }
+  if (url.protocol === 'http:' && !localHosts.has(url.hostname)) {
+    throw new Error('لأسباب أمنية، يجب أن يستعمل عنوان المزود السحابي بروتوكول HTTPS.');
+  }
+  return baseUrl.replace(/\/+$/, '');
+}
+
+/* -------------------------------------------------------------------------- */
+/*                             Gmail sync engine                              */
+/* -------------------------------------------------------------------------- */
+
+const syncState = {
+  runningIds: new Set(),
+  runningAll: false,
+  schedulerBusy: false,
+};
+
+function buildSyncStatus() {
+  const config = loadConfig();
+  const mailboxStatus = {};
+  for (const mb of config.mailboxes) {
+    mailboxStatus[mb.id] = {
+      running: syncState.runningIds.has(mb.id),
+      lastSyncAt: mb.lastSyncAt || null,
+      lastAttemptAt: mb.lastAttemptAt || null,
+      lastSyncError: mb.lastSyncError || null,
+      lastAdded: mb.lastAdded || 0,
+    };
+  }
+  return {
+    running: syncState.runningAll || syncState.runningIds.size > 0,
+    runningAll: syncState.runningAll,
+    runningIds: [...syncState.runningIds],
+    mailboxes: mailboxStatus,
+    autoSyncEnabled: config.mailboxes.some((mb) => Number(mb.autoSyncMin) > 0 && Boolean(mb.appPassword)),
+    serverTime: nowIso(),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/*                     WhatsApp alert queue (serialized)                          */
+/* -------------------------------------------------------------------------- */
+
+let whatsappChain = Promise.resolve();
+
+function withWhatsAppLock(fn) {
+  const task = whatsappChain.then(fn, fn);
+  whatsappChain = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  return task;
+}
+
+function compactSweep(sweep) {
+  if (!sweep) return null;
+  if (sweep.skipped) return { skipped: true, processed: [] };
+  return {
+    ok: sweep.ok,
+    sent: sweep.sent || 0,
+    simulated: sweep.simulated || 0,
+    failed: sweep.failed || 0,
+    remaining: sweep.remaining || 0,
+    processed: (sweep.processed || []).map((p) => ({
+      emailId: p.emailId,
+      subject: p.subject,
+      status: p.status,
+      channel: p.channel,
+      simulated: Boolean(p.simulated),
+      error: p.error || null,
+      notificationId: p.notificationId || null,
+      to: p.to || null,
+    })),
+  };
+}
+
+function sweepWhatsApp(trigger, options = {}) {
+  return withWhatsAppLock(async () => {
+    const result = await runWhatsAppSweep(loadDb(), { trigger, ...options });
+    if (result && Array.isArray(result.processed) && result.processed.length) saveDb();
+    return compactSweep(result);
+  }).catch((err) => {
+    console.warn('[whatsapp] تعذر تنفيذ فحص الإشعارات:', err?.message);
+    return null;
+  });
+}
+
+function notifyEmailById(emailId, { trigger = 'manual', force = false } = {}) {
+  return withWhatsAppLock(async () => {
+    const db = loadDb();
+    const config = loadConfig();
+    const email = db.emails.find((e) => e.id === emailId);
+    if (!email) return null;
+    const result = await maybeNotifyEmail(email, { trigger, force, db, config });
+    saveDb();
+    return { result, email: publicEmail(email) };
+  });
+}
+
+function persistRawAttachments(emailId, rawAttachments = []) {
+  const out = [];
+  for (const raw of rawAttachments) {
+    const id = newAttachmentId();
+    const filename = raw.filename || 'مرفق';
+    const contentType = raw.contentType || 'application/octet-stream';
+    const size = raw.size || raw.content?.length || 0;
+    let storedName = null;
+    if (raw.content && raw.content.length && size <= MAX_ATTACHMENT_BYTES) {
+      try {
+        storedName = saveAttachmentBuffer({
+          emailId,
+          attachmentId: id,
+          filename,
+          contentType,
+          buffer: raw.content,
+        });
+      } catch (err) {
+        console.warn('[sync] تعذر تخزين المرفق:', filename, err?.message);
+      }
+    }
+    out.push({
+      id,
+      filename,
+      size,
+      contentType,
+      storedName,
+      hasContent: Boolean(storedName),
+      summary: '',
+      summarySource: null,
+      summaryProvider: null,
+      summarizedAt: null,
+    });
+  }
+  return out;
+}
+
+async function ingestGmailRecords(mailbox, records, lastUid) {
+  const db = loadDb();
+  const existingByMsg = new Map();
+  const existingByUid = new Map();
+  for (const e of db.emails) {
+    if (e.mailboxId !== mailbox.id) continue;
+    if (e.messageId) existingByMsg.set(normalizeMsgId(e.messageId), e);
+    if (e.gmailUid) existingByUid.set(e.gmailUid, e);
+  }
+
+  // Reflect transitions to "read" made in Gmail since the last sync.
+  let flagsChanged = false;
+  for (const rec of records) {
+    const existing = existingByMsg.get(normalizeMsgId(rec.messageId)) || existingByUid.get(rec.uid);
+    if (!existing) continue;
+    if (existing.gmailSeen === undefined) existing.gmailSeen = Boolean(rec.seen);
+    if (rec.seen && existing.gmailSeen === false) {
+      existing.gmailSeen = true;
+      if (!existing.isRead) {
+        existing.isRead = true;
+        existing.updatedAt = nowIso();
+        flagsChanged = true;
+      }
+    }
+  }
+  if (flagsChanged) saveDb();
+
+  const candidates = selectRecordsToImport(records, lastUid);
+  let added = 0;
+
+  for (const rec of candidates) {
+    const msgKey = normalizeMsgId(rec.messageId);
+    if (existingByMsg.has(msgKey) || existingByUid.has(rec.uid)) continue;
+
+    const id = newId('mail');
+    const date = rec.date || nowIso();
+    const localDraft = {
+      id,
+      from: { name: rec.from?.name || rec.from?.email || 'مرسل غير معروف', email: rec.from?.email || '', role: '' },
+      subject: rec.subject,
+      body: rec.body,
+      date,
+      company: deriveCompany(rec.from),
+      attachments: [],
+    };
+    const localAnalysis = analyzeLocally(localDraft);
+    const attachments = persistRawAttachments(id, rec.rawAttachments || []);
+
+    const email = {
+      id,
+      source: 'gmail',
+      mailboxId: mailbox.id,
+      mailboxEmail: mailbox.email,
+      mailboxLabel: mailbox.displayName || mailbox.email,
+      gmailUid: rec.uid,
+      messageId: rec.messageId || `<gmail-uid-${rec.uid}@mizan.local>`,
+      inReplyTo: rec.inReplyTo || null,
+      references: rec.references || [],
+      from: localDraft.from,
+      to: rec.to || [],
+      cc: rec.cc || [],
+      subject: rec.subject,
+      body: rec.body,
+      date,
+      receivedAt: rec.internalDate || date,
+      isRead: Boolean(rec.seen),
+      gmailSeen: Boolean(rec.seen),
+      openedAt: null,
+      isReplied: false,
+      ...localAnalysis,
+      attachments,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+
+    // Optional cloud-AI pass for newly arrived mail.
+    const latestConfig = loadConfig();
+    const activeProvider = latestConfig.ai.activeProvider || 'local';
+    if (activeProvider !== 'local' && latestConfig.preferences.autoAnalyze !== false) {
+      try {
+        const aiAnalysis = await analyzeWithAI(email, latestConfig, activeProvider);
+        Object.assign(email, aiAnalysis);
+      } catch (err) {
+        console.warn('[sync] فشل التحليل بالذكاء الاصطناعي، تم الاحتفاظ بالتحليل المحلي:', err?.message);
+        email.analysisWarning = 'تعذر التحليل بالذكاء الاصطناعي؛ استُعمل التحليل المحلي.';
+      }
+    }
+
+
+    db.emails.push(email);
+    existingByMsg.set(msgKey, email);
+    existingByUid.set(rec.uid, email);
+    added += 1;
+    saveDb();
+  }
+
+  return added;
+}
+
+async function runMailboxSync(mailboxId, { reason = 'manual' } = {}) {
+  const config = loadConfig();
+  const mb = config.mailboxes.find((m) => m.id === mailboxId);
+  if (!mb) return { ok: false, mailboxId, error: 'علبة البريد غير موجودة.' };
+  if (syncState.runningIds.has(mb.id)) {
+    return { ok: false, mailboxId, skipped: true, error: 'المزامنة جارية بالفعل لهذه العلبة.' };
+  }
+  if (!mb.appPassword) {
+    return { ok: false, mailboxId, skipped: true, error: 'أضف كلمة مرور التطبيق لهذه العلبة أولًا.' };
+  }
+
+  syncState.runningIds.add(mb.id);
+  const attemptedAt = nowIso();
+  mb.lastAttemptAt = attemptedAt;
+  saveConfig();
+
+  const lastUid = Number(mb.lastUid || 0);
+  try {
+    const { records, maxUid } = await fetchRecentAndUnread({
+      email: mb.email,
+      appPassword: mb.appPassword,
+      limit: mb.fetchLimit,
+    });
+    const added = await ingestGmailRecords(mb, records, lastUid);
+
+    // Re-read config because ingest may have taken a while (AI calls).
+    const freshConfig = loadConfig();
+    const freshMb = freshConfig.mailboxes.find((m) => m.id === mb.id) || mb;
+    freshMb.lastUid = Math.max(lastUid, Number(maxUid) || 0);
+    freshMb.lastSyncAt = nowIso();
+    freshMb.lastSyncError = null;
+    freshMb.lastAdded = added;
+    freshMb.lastAttemptAt = attemptedAt;
+    saveConfig();
+    const whatsappSweep = added > 0 ? await sweepWhatsApp('sync') : null;
+    return { ok: true, mailboxId: mb.id, email: mb.email, name: mb.displayName || mb.email, added, finishedAt: freshMb.lastSyncAt, reason, whatsapp: whatsappSweep };
+  } catch (err) {
+    const message = err?.message || 'تعذرت مزامنة علبة البريد.';
+    const freshConfig = loadConfig();
+    const freshMb = freshConfig.mailboxes.find((m) => m.id === mb.id);
+    if (freshMb) {
+      freshMb.lastSyncError = message;
+      freshMb.lastAttemptAt = attemptedAt;
+      freshMb.lastAdded = 0;
+      saveConfig();
+    }
+    return { ok: false, mailboxId: mb.id, email: mb.email, name: mb.displayName || mb.email, error: message, reason };
+  } finally {
+    syncState.runningIds.delete(mb.id);
+  }
+}
+
+async function runAllMailboxesSync({ reason = 'manual' } = {}) {
+  if (syncState.runningAll) {
+    return { ok: false, busy: true, error: 'عملية مزامنة شاملة جارية بالفعل.', results: [] };
+  }
+  const config = loadConfig();
+  if (!config.mailboxes.length) {
+    return { ok: false, error: 'لم تتم إضافة أي علبة بريد بعد. أضف علبة Gmail من الإعدادات.', results: [] };
+  }
+  syncState.runningAll = true;
+  try {
+    const results = [];
+    for (const mb of loadConfig().mailboxes) {
+      results.push(await runMailboxSync(mb.id, { reason }));
+    }
+    return { ok: results.some((r) => r.ok), results };
+  } finally {
+    syncState.runningAll = false;
+  }
+}
+
+async function schedulerTick() {
+  if (syncState.schedulerBusy) return;
+  syncState.schedulerBusy = true;
+  try {
+    const config = loadConfig();
+    const now = Date.now();
+    for (const mb of config.mailboxes) {
+      const intervalMin = Number(mb.autoSyncMin) || 0;
+      if (intervalMin <= 0 || !mb.appPassword) continue;
+      if (syncState.runningIds.has(mb.id)) continue;
+      const last = mb.lastAttemptAt ? new Date(mb.lastAttemptAt).getTime() : 0;
+      if (!last || now - last >= intervalMin * 60_000 - 1000) {
+        await runMailboxSync(mb.id, { reason: 'auto' });
+      }
+    }
+    // Time-based pass: alerts whose deadline enters / leaves the 2-day window,
+    // as well as mails made eligible by a manual edit, are picked up here too.
+    await sweepWhatsApp('scheduler');
+  } catch (err) {
+    console.warn('[sync] خطأ في المجدول التلقائي:', err?.message);
+  } finally {
+    syncState.schedulerBusy = false;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                   App                                      */
+/* -------------------------------------------------------------------------- */
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '25mb' }));
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  next();
+});
+
+// Health check (unauthenticated, no sensitive data)
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, name: 'mizan-legal-mail', time: nowIso() });
+});
+
+/* ---------------------------------- Auth --------------------------------- */
+
+app.post('/api/auth/login', (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'local';
+  if (loginBlocked(ip)) {
+    return res.status(429).json({ error: 'محاولات دخول كثيرة غير صحيحة. انتظر بضع دقائق ثم أعد المحاولة.' });
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const a = sha256(password);
+  const b = sha256(APP_PASSWORD);
+  const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+  if (!ok) {
+    recordLoginFailure(ip);
+    return res.status(401).json({ error: 'كلمة المرور غير صحيحة. تحقق منها ثم أعد المحاولة.' });
+  }
+  loginAttempts.delete(ip);
+  setSessionCookie(res, createSessionToken());
+  return res.json({ ok: true });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  res.json({ ok: true });
+});
+
+/* -------------------------------- Bootstrap ------------------------------ */
+
+app.get('/api/bootstrap', requireAuth, (req, res) => {
+  const db = loadDb();
+  const config = loadConfig();
+  res.json({
+    emails: sortedEmails(),
+    templates: db.templates.slice(),
+    archive: sortedArchive(),
+    settings: publicSettings(config),
+    providerCatalog: providerCatalog(),
+    sync: buildSyncStatus(),
+    notifications: recentNotifications(),
+    meta: {
+      categoryLabels: CATEGORY_LABELS,
+      priorityLabels: PRIORITY_LABELS,
+      serverTime: nowIso(),
+      demoMode: !config.mailboxes.some((mb) => Boolean(mb.appPassword)),
+    },
+  });
+});
+
+app.get('/api/emails', requireAuth, (req, res) => {
+  res.json({ emails: sortedEmails(), sync: buildSyncStatus() });
+});
+
+app.patch('/api/emails/:id', requireAuth, async (req, res) => {
+  const db = loadDb();
+  const email = db.emails.find((e) => e.id === req.params.id);
+  if (!email) return res.status(404).json({ error: 'الرسالة غير موجودة.' });
+  const body = req.body || {};
+  const notifyRelevant = ['priority', 'deadline', 'category', 'isReplied', 'clientName', 'claimNumber'].some((key) => body[key] !== undefined);
+
+  if (body.category !== undefined) {
+    if (!CATEGORY_IDS.includes(body.category)) return res.status(400).json({ error: 'تصنيف الطلب غير صالح.' });
+    email.category = body.category;
+  }
+  if (body.priority !== undefined) {
+    if (!PRIORITY_IDS.includes(body.priority)) return res.status(400).json({ error: 'درجة الأولوية غير صالحة.' });
+    email.priority = body.priority;
+  }
+  if (body.clientName !== undefined) {
+    email.clientName = String(body.clientName).trim().slice(0, 160) || 'غير محدد';
+  }
+  if (body.claimNumber !== undefined) {
+    email.claimNumber = String(body.claimNumber).trim().slice(0, 80);
+  }
+  if (body.deadline !== undefined) {
+    if (body.deadline === null || body.deadline === '') {
+      email.deadline = null;
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(String(body.deadline))) {
+      email.deadline = String(body.deadline);
+    } else {
+      return res.status(400).json({ error: 'صيغة المهلة غير صالحة.' });
+    }
+  }
+  if (body.markOpened === true) {
+    email.isRead = true;
+    email.openedAt = nowIso();
+  } else {
+    if (body.isRead !== undefined) {
+      email.isRead = Boolean(body.isRead);
+      if (email.isRead && !email.openedAt) email.openedAt = nowIso();
+    }
+    if (body.isReplied !== undefined) email.isReplied = Boolean(body.isReplied);
+  }
+  if (body.priorityReason !== undefined) email.priorityReason = String(body.priorityReason).slice(0, 400);
+  email.updatedAt = nowIso();
+  saveDb();
+
+  let whatsapp = null;
+  let freshEmail = publicEmail(email);
+  if (notifyRelevant) {
+    try {
+      const outcome = await notifyEmailById(email.id, { trigger: 'update' });
+      if (outcome) {
+        whatsapp = outcome.result;
+        freshEmail = outcome.email;
+      }
+    } catch (err) {
+      console.warn('[whatsapp] تعذر فحص الإشعار بعد تعديل الرسالة:', err?.message);
+    }
+  }
+  res.json({ email: freshEmail, whatsapp });
+});
+
+app.post('/api/emails/:id/analyze', requireAuth, async (req, res) => {
+  const db = loadDb();
+  const email = db.emails.find((e) => e.id === req.params.id);
+  if (!email) return res.status(404).json({ error: 'الرسالة غير موجودة.' });
+
+  const config = loadConfig();
+  const providerId = config.ai.activeProvider || 'local';
+  let analysis;
+  let warning = null;
+  let source = 'local';
+
+  if (providerId !== 'local') {
+    try {
+      analysis = await analyzeWithAI(email, config, providerId);
+      source = 'ai';
+    } catch (err) {
+      warning = `تعذر التحليل بواسطة ${PROVIDER_DEFAULTS[providerId]?.name || providerId}: ${err.message} — تم استعمال التحليل المحلي.`;
+      analysis = analyzeLocally(email);
+    }
+  } else {
+    analysis = analyzeLocally(email);
+  }
+
+  Object.assign(email, analysis);
+  email.updatedAt = nowIso();
+  saveDb();
+  let outcome = null;
+  try {
+    outcome = await notifyEmailById(email.id, { trigger: 'analyze' });
+  } catch (err) {
+    console.warn('[whatsapp] تعذر فحص الإشعار بعد التحليل:', err?.message);
+  }
+  res.json({ email: outcome?.email || publicEmail(email), warning, source, whatsapp: outcome?.result || null });
+});
+
+app.post('/api/emails/:id/draft', requireAuth, async (req, res) => {
+  const db = loadDb();
+  const email = db.emails.find((e) => e.id === req.params.id);
+  if (!email) return res.status(404).json({ error: 'الرسالة غير موجودة.' });
+
+  const config = loadConfig();
+  const body = req.body || {};
+  const defaultTone = config.preferences?.defaultTone || 'formal';
+  const tone = TONE_IDS.includes(body.tone) ? body.tone : defaultTone;
+  const instructions = typeof body.instructions === 'string' ? body.instructions.slice(0, 1600) : '';
+  const template = body.templateId ? db.templates.find((t) => t.id === body.templateId) : null;
+
+  const providerId = config.ai.activeProvider || 'local';
+  let warning = null;
+
+  if (providerId === 'local') {
+    const local = buildLocalDraft(email, config, { tone, templateBody: template?.body || '' });
+    return res.json({ ...local, warning: 'المحرك النشط هو التحليل المحلي؛ فعّل مزود ذكاء اصطناعي للحصول على صياغة أكثر تخصيصًا.' });
+  }
+
+  try {
+    const draft = await draftWithAI(email, config, {
+      tone,
+      instructions,
+      templateBody: template?.body || '',
+      templateName: template?.name || '',
+      providerId,
+    });
+    return res.json({ ...draft, warning: null });
+  } catch (err) {
+    warning = `تعذرت الصياغة بواسطة ${PROVIDER_DEFAULTS[providerId]?.name || providerId}: ${err.message} — تم استعمال الصياغة المحلية.`;
+    const local = buildLocalDraft(email, config, { tone, templateBody: template?.body || '' });
+    return res.json({ ...local, warning });
+  }
+});
+
+app.post('/api/emails/:id/send', requireAuth, async (req, res) => {
+  const db = loadDb();
+  const email = db.emails.find((e) => e.id === req.params.id);
+  if (!email) return res.status(404).json({ error: 'الرسالة غير موجودة.' });
+
+  const body = req.body || {};
+  if (body.confirmed !== true) {
+    return res.status(400).json({ error: 'يجب تأكيد الإرسال يدويًا أولًا (المراجعة النهائية).' });
+  }
+  const to = String(body.to || '').trim();
+  const subject = String(body.subject || '').trim().slice(0, 300);
+  const text = String(body.body || '').replace(/\r\n/g, '\n').trim();
+  if (!isValidEmail(to)) return res.status(400).json({ error: 'عنوان المستلم غير صالح.' });
+  if (!subject) return res.status(400).json({ error: 'موضوع الرسالة مطلوب.' });
+  if (text.length < 10) return res.status(400).json({ error: 'نص الرد قصير جدًا.' });
+
+  // Optional reply attachments (base64). Total capped to protect memory.
+  const rawAttachments = Array.isArray(body.attachments) ? body.attachments.slice(0, 10) : [];
+  let totalBytes = 0;
+  const attachments = [];
+  for (const a of rawAttachments) {
+    const name = String(a?.name || a?.filename || 'document').slice(0, 180);
+    const contentType = String(a?.contentType || 'application/octet-stream').slice(0, 120);
+    const b64 = String(a?.contentBase64 || a?.content || '').replace(/^data:[^;]+;base64,/, '');
+    if (!b64) continue;
+    const buf = Buffer.from(b64, 'base64');
+    if (!buf.length) continue;
+    totalBytes += buf.length;
+    if (buf.length > MAX_ATTACHMENT_BYTES) {
+      return res.status(400).json({ error: `المرفق "${name}" يتجاوز الحد الأقصى (25MB).` });
+    }
+    if (totalBytes > 20 * 1024 * 1024) {
+      return res.status(400).json({ error: 'الحجم الإجمالي للمرفقات كبير جدًا (الحد 20MB).' });
+    }
+    attachments.push({ filename: name, content: buf, contentType, size: buf.length });
+  }
+
+  const config = loadConfig();
+  const isDemoEmail = email.source === 'demo' || email.mailboxId === 'demo' || String(email.from?.email || '').endsWith('.example');
+  let delivery = 'demo';
+  let senderEmail = 'demo@mizan.local';
+  let senderMailboxId = 'demo';
+  let sendResult = null;
+
+  if (!isDemoEmail) {
+    const requestedMailboxId = body.mailboxId || email.mailboxId;
+    const mb = config.mailboxes.find((m) => m.id === requestedMailboxId);
+    if (!mb) {
+      return res.status(400).json({ error: 'علبة البريد المرسل منها غير مربوطة. اختر علبة متاحة أو أضف العلبة من الإعدادات.' });
+    }
+    if (!mb.appPassword) {
+      return res.status(400).json({ error: 'كلمة مرور التطبيق غير محفوظة لهذه العلبة. أكمل الإعدادات أولًا.' });
+    }
+    try {
+      sendResult = await sendViaGmail({
+        email: mb.email,
+        appPassword: mb.appPassword,
+        displayName: mb.displayName,
+        to,
+        subject,
+        body: text,
+        inReplyTo: email.messageId || undefined,
+        references: email.references || undefined,
+        attachments,
+      });
+      delivery = 'smtp';
+      senderEmail = mb.email;
+      senderMailboxId = mb.id;
+    } catch (err) {
+      return res.status(502).json({ error: err.message || 'تعذر إرسال الرسالة عبر Gmail.' });
+    }
+  }
+
+  const now = nowIso();
+  const archiveItem = {
+    id: newId('arc'),
+    emailId: email.id,
+    to,
+    toName: `${email.from?.name || ''}${email.company ? ` – ${email.company}` : ''}`.replace(/^ – /, ''),
+    subject,
+    body: text,
+    category: email.category,
+    priority: email.priority,
+    company: email.company,
+    kind: 'reply',
+    sent: delivery === 'smtp',
+    delivery,
+    simulated: delivery === 'demo',
+    fromEmail: senderEmail,
+    mailboxId: senderMailboxId,
+    messageId: sendResult?.messageId || null,
+    attachments: attachments.map((a) => ({ name: a.filename, contentType: a.contentType, size: a.size })),
+    createdAt: now,
+  };
+  db.archive.push(archiveItem);
+  email.isReplied = true;
+  email.isRead = true;
+  email.openedAt = email.openedAt || now;
+  email.updatedAt = now;
+  saveDb();
+
+  return res.json({
+    ok: true,
+    delivery,
+    simulated: delivery === 'demo',
+    message: delivery === 'smtp' ? 'تم إرسال الرد عبر Gmail وحفظ نسخة في الأرشيف.' : 'وضع تجريبي: لم يُرسل بريد فعلي، وتم حفظ الرد في الأرشيف.',
+    email: publicEmail(email),
+    archiveItem,
+    sendResult,
+  });
+});
+
+/* ------------------------------- Attachments ----------------------------- */
+
+function findEmailAndAttachment(emailId, attachmentId) {
+  const db = loadDb();
+  const email = db.emails.find((e) => e.id === emailId);
+  if (!email) return { db, email: null, att: null };
+  const att = (email.attachments || []).find((a) => a.id === attachmentId);
+  return { db, email, att };
+}
+
+app.get('/api/emails/:emailId/attachments/:attachmentId/content', requireAuth, (req, res) => {
+  const { att } = findEmailAndAttachment(req.params.emailId, req.params.attachmentId);
+  if (!att) return res.status(404).json({ error: 'المرفق غير موجود.' });
+  if (!att.storedName) {
+    return res.status(404).json({ error: 'محتوى هذا المرفق غير متوفر (قد يكون كبير الحجم أو لم يُخزَّن عند الاستلام).' });
+  }
+  const buffer = readAttachmentBuffer(att.storedName);
+  if (!buffer) return res.status(404).json({ error: 'ملف المرفق غير موجود على القرص.' });
+
+  const download = req.query.download === '1';
+  const originalMime = String(att.contentType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+  let mime = originalMime || 'application/octet-stream';
+  const riskyInline = /html|xml|javascript|ecmascript/.test(mime) && mime !== 'image/svg+xml';
+  if (!download && riskyInline) mime = 'text/plain; charset=utf-8';
+  if (mime.startsWith('text/') && !/charset/i.test(mime)) mime += '; charset=utf-8';
+
+  const ext = String(att.storedName).split('.').pop() || 'bin';
+  const asciiName = `attachment.${ext.replace(/[^a-z0-9]/gi, '') || 'bin'}`;
+  const encodedName = encodeURIComponent(att.filename || asciiName);
+
+  res.setHeader('Content-Type', mime);
+  res.setHeader('Content-Length', String(buffer.length));
+  res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`);
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; sandbox");
+  res.end(buffer);
+});
+
+app.post('/api/emails/:emailId/attachments/:attachmentId/summary', requireAuth, async (req, res) => {
+  const { db, email, att } = findEmailAndAttachment(req.params.emailId, req.params.attachmentId);
+  if (!email || !att) return res.status(404).json({ error: 'المرفق غير موجود.' });
+  const body = req.body || {};
+  const text = typeof body.text === 'string' ? body.text.slice(0, 20000) : '';
+  const force = Boolean(body.force);
+
+  if (att.summary && !force) {
+    return res.json({ attachment: publicAttachment(att), cached: true, warning: null });
+  }
+
+  const config = loadConfig();
+  const providerId = config.ai.activeProvider || 'local';
+  const usableText = text.replace(/\s+/g, ' ').trim();
+  let result = null;
+  let warning = null;
+
+  if (providerId !== 'local' && usableText.length >= 20) {
+    try {
+      const ai = await summarizeAttachmentWithAI({
+        filename: att.filename,
+        contentType: att.contentType,
+        size: att.size,
+        text,
+        email,
+        config,
+        providerId,
+      });
+      result = { summary: ai.summary, summarySource: 'ai', summaryProvider: providerId };
+    } catch (err) {
+      warning = `تعذر تلخيص المرفق بواسطة ${PROVIDER_DEFAULTS[providerId]?.name || providerId}: ${err.message} — تم استعمال التلخيص المحلي.`;
+    }
+  }
+  if (!result) {
+    result = {
+      summary: summarizeAttachmentLocally({ filename: att.filename, contentType: att.contentType, text, email }),
+      summarySource: 'local',
+      summaryProvider: null,
+    };
+  }
+  att.summary = result.summary;
+  att.summarySource = result.summarySource;
+  att.summaryProvider = result.summaryProvider;
+  att.summarizedAt = nowIso();
+  saveDb();
+  return res.json({ attachment: publicAttachment(att), cached: false, warning });
+});
+
+/* --------------------------------- Templates ----------------------------- */
+
+function validateTemplatePayload(body, { partial = false } = {}) {
+  const out = {};
+  if (!partial || body.name !== undefined) {
+    const name = String(body.name ?? '').trim();
+    if (!name) throw new Error('اسم النموذج مطلوب.');
+    if (name.length > 120) throw new Error('اسم النموذج طويل جدًا.');
+    out.name = name;
+  }
+  if (!partial || body.category !== undefined) {
+    if (!CATEGORY_IDS.includes(body.category)) throw new Error('تصنيف النموذج غير صالح.');
+    out.category = body.category;
+  }
+  if (!partial || body.subject !== undefined) {
+    const subject = String(body.subject ?? '').trim();
+    if (subject.length > 300) throw new Error('موضوع النموذج طويل جدًا.');
+    out.subject = subject;
+  }
+  if (!partial || body.body !== undefined) {
+    const text = String(body.body ?? '').replace(/\r\n/g, '\n').trim();
+    if (!text) throw new Error('نص النموذج مطلوب.');
+    if (text.length > 20000) throw new Error('نص النموذج طويل جدًا.');
+    out.body = text;
+  }
+  return out;
+}
+
+app.get('/api/templates', requireAuth, (req, res) => {
+  res.json({ templates: loadDb().templates.slice() });
+});
+
+app.post('/api/templates', requireAuth, (req, res) => {
+  let payload;
+  try {
+    payload = validateTemplatePayload(req.body || {});
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  const db = loadDb();
+  const now = nowIso();
+  const template = { id: newId('tpl'), ...payload, createdAt: now, updatedAt: now };
+  db.templates.push(template);
+  saveDb();
+  res.status(201).json({ template });
+});
+
+app.put('/api/templates/:id', requireAuth, (req, res) => {
+  const db = loadDb();
+  const template = db.templates.find((t) => t.id === req.params.id);
+  if (!template) return res.status(404).json({ error: 'النموذج غير موجود.' });
+  let payload;
+  try {
+    payload = validateTemplatePayload(req.body || {}, { partial: true });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  Object.assign(template, payload, { updatedAt: nowIso() });
+  saveDb();
+  res.json({ template });
+});
+
+app.delete('/api/templates/:id', requireAuth, (req, res) => {
+  const db = loadDb();
+  const idx = db.templates.findIndex((t) => t.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'النموذج غير موجود.' });
+  const [removed] = db.templates.splice(idx, 1);
+  saveDb();
+  res.json({ ok: true, removed });
+});
+
+/* ---------------------------------- Archive ------------------------------ */
+
+app.get('/api/archive', requireAuth, (req, res) => {
+  res.json({ archive: sortedArchive() });
+});
+
+app.post('/api/archive', requireAuth, (req, res) => {
+  const body = req.body || {};
+  const to = String(body.to || '').trim().slice(0, 180);
+  const subject = String(body.subject || '').trim().slice(0, 300);
+  const text = String(body.body || '').replace(/\r\n/g, '\n').trim().slice(0, 40000);
+  if (!subject) return res.status(400).json({ error: 'موضوع الرد مطلوب قبل الحفظ في الأرشيف.' });
+  if (text.length < 10) return res.status(400).json({ error: 'نص الرد قصير جدًا.' });
+  const category = CATEGORY_IDS.includes(body.category) ? body.category : 'info';
+  const key = body.emailId ? loadDb().emails.find((e) => e.id === body.emailId) : null;
+  const item = {
+    id: newId('arc'),
+    emailId: key?.id || null,
+    to,
+    toName: String(body.toName || (key ? `${key.from?.name || ''}${key.company ? ` – ${key.company}` : ''}` : '')).slice(0, 200),
+    subject,
+    body: text,
+    category,
+    priority: key?.priority || null,
+    company: String(body.company || key?.company || '').slice(0, 160),
+    kind: body.kind === 'reply' ? 'reply' : 'draft',
+    sent: false,
+    delivery: 'archive',
+    fromEmail: String(body.fromEmail || '').slice(0, 180),
+    mailboxId: body.mailboxId || null,
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+  };
+  loadDb().archive.push(item);
+  saveDb();
+  res.status(201).json({ item });
+});
+
+app.delete('/api/archive/:id', requireAuth, (req, res) => {
+  const db = loadDb();
+  const idx = db.archive.findIndex((a) => a.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'العنصر غير موجود في الأرشيف.' });
+  const [removed] = db.archive.splice(idx, 1);
+  saveDb();
+  res.json({ ok: true, removed });
+});
+
+/* --------------------------------- Settings ------------------------------ */
+
+app.get('/api/settings', requireAuth, (req, res) => {
+  res.json({ settings: publicSettings(loadConfig()), providerCatalog: providerCatalog() });
+});
+
+app.put('/api/settings/preferences', requireAuth, (req, res) => {
+  const config = loadConfig();
+  const body = req.body || {};
+  if (body.signature !== undefined) {
+    const signature = String(body.signature).replace(/\r\n/g, '\n').trim();
+    if (signature.length > 1500) return res.status(400).json({ error: 'نص التوقيع طويل جدًا.' });
+    config.preferences.signature = signature;
+  }
+  if (body.defaultTone !== undefined) {
+    if (!TONE_IDS.includes(body.defaultTone)) return res.status(400).json({ error: 'نبرة الصياغة غير صالحة.' });
+    config.preferences.defaultTone = body.defaultTone;
+  }
+  if (body.autoAnalyze !== undefined) config.preferences.autoAnalyze = Boolean(body.autoAnalyze);
+  saveConfig();
+  res.json({ settings: publicSettings(config) });
+});
+
+/* ------------------------------- AI settings ----------------------------- */
+
+app.put('/api/settings/ai/active', requireAuth, (req, res) => {
+  const config = loadConfig();
+  const providerId = String(req.body?.providerId || '');
+  const def = PROVIDER_DEFAULTS[providerId];
+  if (!def) return res.status(400).json({ error: 'مزود الذكاء الاصطناعي غير معروف.' });
+  if (providerId !== 'local' && def.needsKey && !config.ai.providers?.[providerId]?.apiKey) {
+    return res.status(400).json({ error: `أضف مفتاح API الخاص بـ ${def.name} واحفظه أولًا، ثم فعّله كمحرك نشط.` });
+  }
+  config.ai.activeProvider = providerId;
+  saveConfig();
+  res.json({ settings: publicSettings(config) });
+});
+
+app.put('/api/settings/ai/:providerId', requireAuth, (req, res) => {
+  const providerId = req.params.providerId;
+  const def = PROVIDER_DEFAULTS[providerId];
+  if (!def || def.kind === 'local') return res.status(400).json({ error: 'مزود الذكاء الاصطناعي غير معروف.' });
+  const config = loadConfig();
+  const body = req.body || {};
+  const current = config.ai.providers?.[providerId] || { apiKey: '', model: def.defaultModel, baseUrl: '' };
+  let apiKey = current.apiKey || '';
+  if (body.clearKey === true) apiKey = '';
+  else if (typeof body.apiKey === 'string' && body.apiKey.trim()) apiKey = body.apiKey.trim();
+  const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 160) : current.model || def.defaultModel;
+  let baseUrl = current.baseUrl || '';
+  if (typeof body.baseUrl === 'string') {
+    try {
+      baseUrl = validateAiBaseUrl(body.baseUrl.trim());
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  }
+  if (def.needsKey && !apiKey) {
+    return res.status(400).json({ error: `أدخل مفتاح API الخاص بـ ${def.name} أولًا.` });
+  }
+  config.ai.providers[providerId] = { apiKey, model, baseUrl };
+  let note = null;
+  if (config.ai.activeProvider === providerId && def.needsKey && !apiKey) {
+    config.ai.activeProvider = 'local';
+    note = `تم حذف المفتاح، لذا أُعيد المحرك النشط إلى «التحليل المحلي».`;
+  }
+  saveConfig();
+  res.json({ settings: publicSettings(config), note });
+});
+
+app.post('/api/settings/ai/:providerId/test', requireAuth, async (req, res) => {
+  const providerId = req.params.providerId;
+  const def = PROVIDER_DEFAULTS[providerId];
+  if (!def) return res.status(400).json({ error: 'مزود الذكاء الاصطناعي غير معروف.' });
+  const config = loadConfig();
+  const body = req.body || {};
+  try {
+    const overrides = {};
+    if (typeof body.apiKey === 'string' && body.apiKey.trim()) overrides.apiKey = body.apiKey.trim();
+    if (typeof body.model === 'string' && body.model.trim()) overrides.model = body.model.trim();
+    if (typeof body.baseUrl === 'string' && body.baseUrl.trim()) overrides.baseUrl = body.baseUrl.trim();
+    const result = await testProvider(config, providerId, overrides);
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || 'فشل اختبار الاتصال.' });
+  }
+});
+
+/* ------------------------------ WhatsApp alerts -------------------------- */
+
+app.get('/api/whatsapp/notifications', requireAuth, (req, res) => {
+  res.json({ notifications: recentNotifications(60), settings: publicSettings(loadConfig()) });
+});
+
+app.put('/api/settings/whatsapp', requireAuth, async (req, res) => {
+  const config = loadConfig();
+  const body = req.body || {};
+  let next;
+  try {
+    next = applyWhatsAppSettings(config.whatsapp, body);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  config.whatsapp = next;
+  saveConfig();
+
+  let sweep = null;
+  if (next.enabled && body.runSweep !== false) {
+    // Newly enabled / changed window: catch any mail already inside the window.
+    sweep = await sweepWhatsApp('settings', { max: 3 });
+  }
+  return res.json({
+    ok: true,
+    settings: publicSettings(config),
+    whatsapp: publicWhatsAppSettings(config.whatsapp),
+    sweep,
+    notifications: recentNotifications(40),
+  });
+});
+
+app.post('/api/whatsapp/test', requireAuth, async (req, res) => {
+  const config = loadConfig();
+  const db = loadDb();
+  try {
+    const result = await sendWhatsAppTest({
+      config,
+      db,
+      phoneOverride: typeof req.body?.phone === 'string' ? req.body.phone : '',
+      trigger: 'test',
+    });
+    saveDb();
+    return res.json({ ...result, notifications: recentNotifications(40), settings: publicSettings(config) });
+  } catch (err) {
+    saveDb();
+    return res.status(400).json({
+      error: err?.message || 'تعذر إرسال رسالة اختبار واتساب.',
+      notifications: recentNotifications(40),
+      settings: publicSettings(config),
+    });
+  }
+});
+
+app.get('/api/whatsapp/linked/status', requireAuth, (req, res) => {
+  res.json({ ok: true, linked: publicLinkedStatus(), settings: publicSettings(loadConfig()) });
+});
+
+app.post('/api/whatsapp/linked/start', requireAuth, async (req, res) => {
+  try {
+    const linked = await startWhatsAppLinked();
+    return res.json({ ok: true, linked, settings: publicSettings(loadConfig()) });
+  } catch (err) {
+    return res.status(500).json({
+      error: err?.message || 'تعذر بدء ربط واتساب.',
+      linked: publicLinkedStatus(),
+    });
+  }
+});
+
+app.post('/api/whatsapp/linked/logout', requireAuth, async (req, res) => {
+  try {
+    const linked = await logoutWhatsAppLinked();
+    return res.json({ ok: true, linked, settings: publicSettings(loadConfig()) });
+  } catch (err) {
+    return res.status(500).json({
+      error: err?.message || 'تعذر فصل واتساب المرتبط.',
+      linked: publicLinkedStatus(),
+    });
+  }
+});
+
+app.post('/api/emails/:id/notify', requireAuth, async (req, res) => {
+  const db = loadDb();
+  const email = db.emails.find((e) => e.id === req.params.id);
+  if (!email) return res.status(404).json({ error: 'الرسالة غير موجودة.' });
+  const force = req.body?.force !== false;
+  const outcome = await notifyEmailById(email.id, { trigger: 'manual', force });
+  const config = loadConfig();
+  if (!outcome) return res.status(404).json({ error: 'الرسالة غير موجودة.' });
+  const result = outcome.result;
+  let message = '';
+  if (result.status === 'sent') message = `تم إرسال إشعار واتساب إلى ${result.to || config.whatsapp?.phone || ''}.`;
+  else if (result.status === 'simulated') message = 'سُجّل الإشعار في وضع المحاكاة (لم تُضبط قناة إرسال بعد). اضبط قناة واتساب من الإعدادات لإرسال حقيقي.';
+  else if (result.status === 'failed') message = result.error || 'تعذر إرسال الإشعار.';
+  else if (result.skipped && result.duplicate) message = 'سبق إرسال إشعار لهذه الرسالة بنفس المهلة.';
+  else message = result.reason || 'الرسالة غير مؤهلة لإشعار واتساب.';
+  return res.json({
+    ok: Boolean(result.ok),
+    ...result,
+    message,
+    email: outcome.email,
+    settings: publicSettings(config),
+    notifications: recentNotifications(40),
+  });
+});
+
+/* ----------------------------- Mailbox settings -------------------------- */
+
+app.post('/api/mailboxes', requireAuth, (req, res) => {
+  const config = loadConfig();
+  const body = req.body || {};
+  const email = String(body.email || '').trim().toLowerCase();
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'عنوان Gmail غير صالح. أدخل عنوانًا مثل nom@gmail.com.' });
+  if (config.mailboxes.some((m) => m.email.toLowerCase() === email)) {
+    return res.status(409).json({ error: 'هذه العلبة مضافة بالفعل. يمكنك تعديل إعداداتها من القائمة.' });
+  }
+  const appPassword = String(body.appPassword || '').replace(/\s+/g, '');
+  if (!appPassword) return res.status(400).json({ error: 'أدخل كلمة مرور التطبيق الخاصة بحساب Gmail (16 حرفًا).' });
+  if (config.mailboxes.length >= 12) return res.status(400).json({ error: 'الحد الأقصى هو 12 علبة بريد.' });
+  const mb = mailboxDefaults({
+    email,
+    appPassword,
+    displayName: String(body.displayName || '').trim().slice(0, 80) || email.split('@')[0],
+    fetchLimit: clampInt(body.fetchLimit, 5, 50, 20),
+    autoSyncMin: clampInt(body.autoSyncMin, 0, 60, 2),
+  });
+  config.mailboxes.push(mb);
+  saveConfig();
+  res.status(201).json({ mailbox: publicMailbox(mb), settings: publicSettings(config) });
+});
+
+app.put('/api/mailboxes/:id', requireAuth, (req, res) => {
+  const config = loadConfig();
+  const mb = config.mailboxes.find((m) => m.id === req.params.id);
+  if (!mb) return res.status(404).json({ error: 'علبة البريد غير موجودة.' });
+  const body = req.body || {};
+  let credentialsChanged = false;
+
+  if (body.email !== undefined) {
+    const email = String(body.email).trim().toLowerCase();
+    if (!isValidEmail(email)) return res.status(400).json({ error: 'عنوان Gmail غير صالح.' });
+    if (config.mailboxes.some((m) => m.id !== mb.id && m.email.toLowerCase() === email)) {
+      return res.status(409).json({ error: 'هذه العلبة مضافة بالفعل.' });
+    }
+    if (email !== mb.email.toLowerCase()) {
+      mb.email = email;
+      credentialsChanged = true;
+    }
+  }
+  if (typeof body.appPassword === 'string' && body.appPassword.trim()) {
+    mb.appPassword = body.appPassword.replace(/\s+/g, '');
+    credentialsChanged = true;
+  }
+  if (body.displayName !== undefined) {
+    mb.displayName = String(body.displayName).trim().slice(0, 80) || mb.email.split('@')[0];
+  }
+  if (body.fetchLimit !== undefined) mb.fetchLimit = clampInt(body.fetchLimit, 5, 50, mb.fetchLimit || 20);
+  if (body.autoSyncMin !== undefined) mb.autoSyncMin = clampInt(body.autoSyncMin, 0, 60, mb.autoSyncMin ?? 2);
+  if (credentialsChanged) {
+    mb.lastUid = 0;
+    mb.verifiedAt = null;
+    mb.lastSyncError = null;
+    mb.lastSyncAt = null;
+  }
+  saveConfig();
+  res.json({ mailbox: publicMailbox(mb), settings: publicSettings(config) });
+});
+
+app.delete('/api/mailboxes/:id', requireAuth, (req, res) => {
+  const config = loadConfig();
+  const idx = config.mailboxes.findIndex((m) => m.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'علبة البريد غير موجودة.' });
+  if (syncState.runningIds.has(req.params.id)) {
+    return res.status(409).json({ error: 'لا يمكن حذف العلبة أثناء جريان المزامنة. انتظر انتهاءها.' });
+  }
+  config.mailboxes.splice(idx, 1);
+  saveConfig();
+  res.json({ ok: true, settings: publicSettings(config) });
+});
+
+app.post('/api/mailboxes/:id/test', requireAuth, async (req, res) => {
+  const config = loadConfig();
+  const mb = config.mailboxes.find((m) => m.id === req.params.id);
+  if (!mb) return res.status(404).json({ error: 'علبة البريد غير موجودة.' });
+  try {
+    await testGmailConnection({ email: mb.email, appPassword: mb.appPassword });
+    mb.verifiedAt = nowIso();
+    mb.lastSyncError = null;
+    saveConfig();
+    return res.json({
+      ok: true,
+      message: 'تم الاتصال بنجاح بخادمي Gmail (IMAP للقراءة وSMTP للإرسال).',
+      mailbox: publicMailbox(mb),
+      settings: publicSettings(loadConfig()),
+    });
+  } catch (err) {
+    mb.lastSyncError = err.message;
+    saveConfig();
+    return res.status(400).json({ error: err.message, mailbox: publicMailbox(mb) });
+  }
+});
+
+app.post('/api/mailboxes/:id/sync', requireAuth, async (req, res) => {
+  const config = loadConfig();
+  const mb = config.mailboxes.find((m) => m.id === req.params.id);
+  if (!mb) return res.status(404).json({ error: 'علبة البريد غير موجودة.' });
+  const result = await runMailboxSync(mb.id, { reason: 'manual' });
+  res.json({
+    ok: Boolean(result.ok),
+    result,
+    emails: sortedEmails(),
+    settings: publicSettings(loadConfig()),
+    sync: buildSyncStatus(),
+  });
+});
+
+app.post('/api/sync', requireAuth, async (req, res) => {
+  const config = loadConfig();
+  if (!config.mailboxes.length) {
+    return res.status(400).json({ error: 'لم تتم إضافة أي علبة بريد بعد. أضف علبة Gmail من الإعدادات أولًا.' });
+  }
+  const summary = await runAllMailboxesSync({ reason: 'manual' });
+  res.json({
+    ...summary,
+    emails: sortedEmails(),
+    settings: publicSettings(loadConfig()),
+    sync: buildSyncStatus(),
+  });
+});
+
+app.get('/api/sync/status', requireAuth, (req, res) => {
+  res.json({ sync: buildSyncStatus() });
+});
+
+/* ------------------------------ API 404 / errors ------------------------- */
+
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'المسار المطلوب غير موجود.' });
+});
+
+/* ------------------------------ Static frontend -------------------------- */
+
+if (fs.existsSync(DIST_DIR)) {
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self'; worker-src 'self' blob:; connect-src 'self'; frame-ancestors 'self'",
+    );
+    next();
+  });
+  app.use(express.static(DIST_DIR, { index: false, maxAge: '1h' }));
+  app.get('*', (req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  });
+} else {
+  app.use(express.static(PUBLIC_DIR));
+  app.get('*', (req, res) => {
+    res
+      .status(503)
+      .type('text/plain; charset=utf-8')
+      .send('واجهة التطبيق لم تُبنَ بعد. شغّل "npm run build" ثم أعد تشغيل الخادم، أو استعمل "npm run dev" للتطوير.');
+  });
+}
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'حجم البيانات المرسلة كبير جدًا.' });
+  }
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ error: 'صيغة JSON غير صالحة.' });
+  }
+  console.error('[server] خطأ غير متوقع:', err);
+  return res.status(500).json({ error: 'حدث خطأ غير متوقع في الخادم. راجع سجل الخادم لمزيد من التفاصيل.' });
+});
+
+/* --------------------------------- Start --------------------------------- */
+
+const server = app.listen(PORT, HOST, () => {
+  const config = loadConfig();
+  console.log(`\n  لوحة قيادة البريد الإلكتروني | Gestion de Boîte Mail`);
+  console.log(`  ➜  http://localhost:${PORT}`);
+  console.log(`  ➜  علب البريد المضافة: ${config.mailboxes.length} | المحرك النشط: ${PROVIDER_DEFAULTS[config.ai.activeProvider]?.name || config.ai.activeProvider}`);
+  const wa = publicWhatsAppSettings(config.whatsapp);
+  console.log(`  ➜  إشعارات واتساب: ${wa.enabled ? `مفعّلة — القناة: ${wa.activeChannelLabel}${wa.simulated ? ' (محاكاة)' : ''} — الرقم: ${wa.phone}` : 'غير مفعّلة'}`);
+  console.log(`  ➜  كلمة مرور الدخول مضبوطة عبر APP_PASSWORD (الافتراضية: sadiyahya).\n`);
+  // Restore an already-linked WhatsApp Web session (free automatic channel).
+  initWhatsAppLinked();
+  // Kick off the auto-sync scheduler shortly after startup.
+  setTimeout(() => { schedulerTick(); }, 6000);
+});
+
+const scheduler = setInterval(() => { schedulerTick(); }, 15_000);
+if (typeof scheduler.unref === 'function') scheduler.unref();
+
+function shutdown() {
+  clearInterval(scheduler);
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

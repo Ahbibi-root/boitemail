@@ -1,0 +1,11 @@
+node_modules
+dist
+*.log
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+
+# Local runtime data: mailbox config + credentials, email DB, attachments, WhatsApp session, session secret
+server/data/
+
