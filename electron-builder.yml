@@ -1,0 +1,46 @@
+appId: com.ahbibi.boitemail
+productName: Boite Mail
+copyright: Copyright © 2026 Ahbibi
+
+directories:
+  output: release
+  buildResources: build
+
+# asar is disabled so the embedded Express server (ESM) and native modules
+# (e.g. @napi-rs/canvas used by PDF.js) load reliably on Windows.
+asar: false
+npmRebuild: false
+
+files:
+  - package.json
+  - dist/**/*
+  - public/**/*
+  - server/**/*
+  - '!server/data/**/*'
+  - '!server/ai.js.bak'
+  - '!server/_api_test.mjs'
+  - electron/**/*
+  - '!**/*.map'
+  - '!**/*.tsbuildinfo'
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: Boite-Mail-Setup-${version}.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: Boite Mail
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
+  deleteAppDataOnUninstall: false
+  runAfterFinish: true
+  differentialPackage: false

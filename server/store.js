@@ -1,16 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { buildSeedDb } from './seed.js';
 import { MODEL_DOC_TEMPLATES } from './modelTemplates.js';
 import { PROVIDER_DEFAULTS } from './ai.js';
 import { WHATSAPP_DEFAULTS } from './whatsapp.js';
+import { DATA_DIR } from './dataDir.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+export { DATA_DIR };
 
-export const DATA_DIR = path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 

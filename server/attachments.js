@@ -1,12 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
+import { DATA_DIR } from './dataDir.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-export const ATTACHMENTS_DIR = path.join(__dirname, 'data', 'attachments');
+export const ATTACHMENTS_DIR = path.join(DATA_DIR, 'attachments');
 
 const MIME_EXT = {
   'application/pdf': 'pdf',
