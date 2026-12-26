@@ -48,6 +48,17 @@ import {
   sendViaGmail,
 } from './mail.js';
 import {
+  buildGoogleAuthUrl,
+  createPkcePair,
+  randomOAuthState,
+  googleRedirectUri,
+  exchangeGoogleCode,
+  refreshGoogleAccessToken,
+  fetchGoogleUserEmail,
+  emailFromIdToken,
+  revokeGoogleToken,
+} from './googleOAuth.js';
+import {
   saveAttachmentBuffer,
   readAttachmentBuffer,
   attachmentExists,
@@ -335,12 +346,22 @@ function publicEmail(email) {
   };
 }
 
+function mailboxHasCredentials(mb) {
+  if (!mb) return false;
+  if (mb.authType === 'oauth') return Boolean(mb.oauth?.refreshToken);
+  return Boolean(mb.appPassword);
+}
+
 function publicMailbox(mb) {
+  const authType = mb.authType === 'oauth' ? 'oauth' : 'appPassword';
   return {
     id: mb.id,
     email: mb.email,
+    authType,
     displayName: mb.displayName || '',
     hasPassword: Boolean(mb.appPassword),
+    hasOAuth: Boolean(mb.oauth?.refreshToken),
+    oauthConnectedAt: mb.oauth?.connectedAt || null,
     fetchLimit: mb.fetchLimit || 20,
     autoSyncMin: mb.autoSyncMin ?? 2,
     verifiedAt: mb.verifiedAt || null,
@@ -367,6 +388,12 @@ function publicSettings(config) {
   }
   return {
     mailboxes: (config.mailboxes || []).map(publicMailbox),
+    googleOAuth: {
+      clientId: String(config.googleOAuth?.clientId || ''),
+      hasClientSecret: Boolean(config.googleOAuth?.clientSecret),
+      redirectUri: googleRedirectUri(),
+      configured: Boolean(String(config.googleOAuth?.clientId || '').trim()),
+    },
     ai: {
       activeProvider: config.ai.activeProvider || 'local',
       providers,
@@ -481,7 +508,7 @@ function buildSyncStatus() {
     runningAll: syncState.runningAll,
     runningIds: [...syncState.runningIds],
     mailboxes: mailboxStatus,
-    autoSyncEnabled: config.mailboxes.some((mb) => Number(mb.autoSyncMin) > 0 && Boolean(mb.appPassword)),
+    autoSyncEnabled: config.mailboxes.some((mb) => Number(mb.autoSyncMin) > 0 && mailboxHasCredentials(mb)),
     serverTime: nowIso(),
   };
 }
@@ -830,6 +857,53 @@ async function backfillAttachmentAnalysis() {
   }
 }
 
+function mailboxMissingCredentialsMessage(mb) {
+  return mb?.authType === 'oauth'
+    ? 'ربط Google OAuth غير مكتمل لهذه العلبة. أعد الربط عبر Google من إعدادات العلبة.'
+    : 'أضف كلمة مرور التطبيق لهذه العلبة أولًا.';
+}
+
+/**
+ * Return IMAP/SMTP auth material for a mailbox. OAuth mailboxes get a fresh
+ * access token (refreshing it with the stored refresh token when needed);
+ * app-password mailboxes keep the legacy credentials path.
+ */
+async function mailboxMailAuth(mb, config = loadConfig()) {
+  if (mb.authType === 'oauth') {
+    const oauth = mb.oauth || {};
+    if (oauth.accessToken && Number(oauth.expiresAt || 0) > Date.now() + 60_000) {
+      return { email: mb.email, authType: 'oauth', accessToken: oauth.accessToken };
+    }
+    if (!oauth.refreshToken) {
+      throw new Error(mailboxMissingCredentialsMessage(mb));
+    }
+    const clientId = String(config.googleOAuth?.clientId || '').trim();
+    if (!clientId) {
+      throw new Error('أضف Google OAuth Client ID من إعدادات Gmail أولًا.');
+    }
+    const tokens = await refreshGoogleAccessToken({
+      clientId,
+      clientSecret: String(config.googleOAuth?.clientSecret || ''),
+      refreshToken: oauth.refreshToken,
+    });
+    mb.oauth = {
+      ...oauth,
+      accessToken: tokens.access_token,
+      expiresAt: Date.now() + Math.max(60, Number(tokens.expires_in) || 3600) * 1000,
+      tokenType: tokens.token_type || oauth.tokenType || 'Bearer',
+      scope: tokens.scope || oauth.scope || '',
+      refreshedAt: nowIso(),
+      ...(tokens.refresh_token ? { refreshToken: tokens.refresh_token } : {}),
+    };
+    saveConfig();
+    return { email: mb.email, authType: 'oauth', accessToken: mb.oauth.accessToken };
+  }
+  if (!mb.appPassword) {
+    throw new Error(mailboxMissingCredentialsMessage(mb));
+  }
+  return { email: mb.email, authType: 'appPassword', appPassword: mb.appPassword };
+}
+
 async function runMailboxSync(mailboxId, { reason = 'manual' } = {}) {
   const config = loadConfig();
   const mb = config.mailboxes.find((m) => m.id === mailboxId);
@@ -837,8 +911,8 @@ async function runMailboxSync(mailboxId, { reason = 'manual' } = {}) {
   if (syncState.runningIds.has(mb.id)) {
     return { ok: false, mailboxId, skipped: true, error: 'المزامنة جارية بالفعل لهذه العلبة.' };
   }
-  if (!mb.appPassword) {
-    return { ok: false, mailboxId, skipped: true, error: 'أضف كلمة مرور التطبيق لهذه العلبة أولًا.' };
+  if (!mailboxHasCredentials(mb)) {
+    return { ok: false, mailboxId, skipped: true, error: mailboxMissingCredentialsMessage(mb) };
   }
 
   syncState.runningIds.add(mb.id);
@@ -848,9 +922,9 @@ async function runMailboxSync(mailboxId, { reason = 'manual' } = {}) {
 
   const lastUid = Number(mb.lastUid || 0);
   try {
+    const auth = await mailboxMailAuth(mb, config);
     const { records, maxUid } = await fetchRecentAndUnread({
-      email: mb.email,
-      appPassword: mb.appPassword,
+      ...auth,
       limit: mb.fetchLimit,
     });
     const added = await ingestGmailRecords(mb, records, lastUid);
@@ -910,7 +984,7 @@ async function schedulerTick() {
     const now = Date.now();
     for (const mb of config.mailboxes) {
       const intervalMin = Number(mb.autoSyncMin) || 0;
-      if (intervalMin <= 0 || !mb.appPassword) continue;
+      if (intervalMin <= 0 || !mailboxHasCredentials(mb)) continue;
       if (syncState.runningIds.has(mb.id)) continue;
       const last = mb.lastAttemptAt ? new Date(mb.lastAttemptAt).getTime() : 0;
       if (!last || now - last >= intervalMin * 60_000 - 1000) {
@@ -1241,7 +1315,7 @@ app.get('/api/bootstrap', requireAuth, (req, res) => {
       categoryLabels: CATEGORY_LABELS,
       priorityLabels: PRIORITY_LABELS,
       serverTime: nowIso(),
-      demoMode: !config.mailboxes.some((mb) => Boolean(mb.appPassword)),
+      demoMode: !config.mailboxes.some((mb) => mailboxHasCredentials(mb)),
     },
   });
 });
@@ -1467,13 +1541,13 @@ app.post('/api/emails/:id/send', requireAuth, async (req, res) => {
     if (!mb) {
       return res.status(400).json({ error: 'علبة البريد المرسل منها غير مربوطة. اختر علبة متاحة أو أضف العلبة من الإعدادات.' });
     }
-    if (!mb.appPassword) {
-      return res.status(400).json({ error: 'كلمة مرور التطبيق غير محفوظة لهذه العلبة. أكمل الإعدادات أولًا.' });
+    if (!mailboxHasCredentials(mb)) {
+      return res.status(400).json({ error: mailboxMissingCredentialsMessage(mb) });
     }
     try {
+      const auth = await mailboxMailAuth(mb, config);
       sendResult = await sendViaGmail({
-        email: mb.email,
-        appPassword: mb.appPassword,
+        ...auth,
         displayName: mb.displayName,
         to,
         subject,
@@ -2075,6 +2149,297 @@ app.post('/api/emails/:id/notify', requireAuth, async (req, res) => {
   });
 });
 
+/* --------------------------- Google OAuth 2.0 ----------------------------- */
+
+const pendingGoogleOAuth = new Map();
+const OAUTH_PENDING_TTL_MS = 30 * 60 * 1000;
+
+function cleanupPendingGoogleOAuth() {
+  const now = Date.now();
+  for (const [state, pending] of pendingGoogleOAuth.entries()) {
+    if (now - pending.createdAt > OAUTH_PENDING_TTL_MS) pendingGoogleOAuth.delete(state);
+  }
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function oauthResultPage({ ok, message }) {
+  const title = ok ? 'تم الربط بنجاح' : 'تعذر إتمام الربط';
+  const accent = ok ? '#1f7a4d' : '#b23b1f';
+  const bg = ok ? '#eaf7ef' : '#fdeee8';
+  return `<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Boite Mail — ${escapeHtml(title)}</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0f1a2b; font-family: "Segoe UI", Tahoma, Arial, sans-serif; padding: 24px; }
+  .card { width: min(560px, 100%); background: #fffdf8; border-radius: 20px; padding: 30px 28px; box-shadow: 0 24px 60px rgba(0,0,0,.35); text-align: center; }
+  .badge { width: 62px; height: 62px; border-radius: 50%; background: ${bg}; color: ${accent}; display: flex; align-items: center; justify-content: center; margin: 0 auto 16px; font-size: 32px; font-weight: 700; }
+  h1 { margin: 0 0 10px; font-size: 22px; color: #0f1a2b; }
+  p { margin: 0; color: #4a5568; line-height: 1.9; font-size: 15px; word-break: break-word; }
+  .hint { margin-top: 18px; font-size: 13px; color: #6b7280; }
+  button { margin-top: 20px; border: 0; border-radius: 11px; padding: 10px 22px; background: #0f1a2b; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+  button:hover { opacity: .9; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">${ok ? '✓' : '!'}</div>
+    <h1>${escapeHtml(title)}</h1>
+    <p>${escapeHtml(message)}</p>
+    <p class="hint">يمكنك إغلاق هذه الصفحة والعودة إلى تطبيق Boite Mail.</p>
+    <button type="button" onclick="window.close()">إغلاق الصفحة</button>
+  </main>
+  <script>setTimeout(function(){ try { window.close(); } catch (e) {} }, ${ok ? 2500 : 12000});</script>
+</body>
+</html>`;
+}
+
+function sendOAuthResultPage(res, status, ok, message) {
+  res.status(status).type('html').send(oauthResultPage({ ok, message }));
+}
+
+app.put('/api/settings/google-oauth', requireAuth, (req, res) => {
+  const config = loadConfig();
+  const body = req.body || {};
+  if (!config.googleOAuth || typeof config.googleOAuth !== 'object') {
+    config.googleOAuth = { clientId: '', clientSecret: '' };
+  }
+  const prevClientId = String(config.googleOAuth.clientId || '').trim();
+  if (body.clientId !== undefined) {
+    const nextClientId = String(body.clientId || '').trim();
+    if (nextClientId && !/\.apps\.googleusercontent\.com$/i.test(nextClientId)) {
+      return res.status(400).json({ error: 'Google OAuth Client ID يجب أن ينتهي بـ .apps.googleusercontent.com.' });
+    }
+    if (nextClientId !== prevClientId) {
+      config.googleOAuth.clientId = nextClientId;
+      config.googleOAuth.clientSecret = '';
+    }
+  }
+  if (typeof body.clientSecret === 'string' && body.clientSecret.trim()) {
+    config.googleOAuth.clientSecret = body.clientSecret.trim();
+  }
+  if (body.clearClientSecret === true) {
+    config.googleOAuth.clientSecret = '';
+  }
+  saveConfig();
+  res.json({ ok: true, settings: publicSettings(config) });
+});
+
+app.post('/api/oauth/google/start', requireAuth, (req, res) => {
+  cleanupPendingGoogleOAuth();
+  const config = loadConfig();
+  const body = req.body || {};
+  const clientId = String(config.googleOAuth?.clientId || '').trim();
+  if (!clientId) {
+    return res.status(400).json({ error: 'أضف Google OAuth Client ID من إعدادات Gmail أولًا.' });
+  }
+  const purpose = body.purpose === 'reconnect' ? 'reconnect' : 'add';
+  let mb = null;
+  let email = '';
+  if (purpose === 'reconnect') {
+    mb = config.mailboxes.find((m) => m.id === String(body.mailboxId || ''));
+    if (!mb) return res.status(404).json({ error: 'علبة البريد غير موجودة.' });
+    if (syncState.runningIds.has(mb.id)) {
+      return res.status(409).json({ error: 'انتظر انتهاء المزامنة الجارية قبل إعادة الربط عبر Google.' });
+    }
+    email = mb.email.toLowerCase();
+  } else {
+    email = String(body.email || '').trim().toLowerCase();
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'عنوان Gmail غير صالح. أدخل عنوانًا مثل nom@gmail.com.' });
+    }
+    if (config.mailboxes.some((m) => m.email.toLowerCase() === email)) {
+      return res.status(409).json({ error: 'هذه العلبة مضافة بالفعل. استخدم زر «إعادة الربط عبر Google» من قائمة العلبة.' });
+    }
+    if (config.mailboxes.length >= 12) {
+      return res.status(400).json({ error: 'الحد الأقصى هو 12 علبة بريد.' });
+    }
+  }
+
+  const state = randomOAuthState();
+  const { verifier, challenge } = createPkcePair();
+  const redirectUri = googleRedirectUri();
+  const pending = {
+    state,
+    purpose,
+    mailboxId: mb?.id || null,
+    email,
+    displayName:
+      purpose === 'add'
+        ? String(body.displayName || '').trim().slice(0, 80) || email.split('@')[0]
+        : '',
+    fetchLimit: purpose === 'add' ? clampInt(body.fetchLimit, 5, 50, 20) : 0,
+    autoSyncMin: purpose === 'add' ? clampInt(body.autoSyncMin, 0, 60, 2) : 0,
+    codeVerifier: verifier,
+    redirectUri,
+    createdAt: Date.now(),
+    status: 'pending',
+    error: null,
+  };
+  pendingGoogleOAuth.set(state, pending);
+  const url = buildGoogleAuthUrl({
+    clientId,
+    redirectUri,
+    state,
+    codeChallenge: challenge,
+    loginHint: email,
+  });
+  return res.json({ ok: true, state, url, redirectUri });
+});
+
+app.get('/api/oauth/google/callback', async (req, res) => {
+  cleanupPendingGoogleOAuth();
+  const state = String(req.query.state || '');
+  const pending = pendingGoogleOAuth.get(state);
+  if (!pending) {
+    return sendOAuthResultPage(res, 400, false, 'طلب الربط غير صالح أو انتهت صلاحيته. أعد المحاولة من داخل التطبيق.');
+  }
+  if (pending.status !== 'pending') {
+    const alreadyOk = pending.status === 'success';
+    return sendOAuthResultPage(
+      res,
+      alreadyOk ? 200 : 400,
+      alreadyOk,
+      alreadyOk ? 'تم ربط الحساب مسبقًا. يمكنك العودة إلى تطبيق Boite Mail.' : pending.error || 'تعذر إتمام الربط.',
+    );
+  }
+
+  const oauthError = String(req.query.error || '');
+  if (oauthError) {
+    pending.status = 'error';
+    pending.error = oauthError === 'access_denied' ? 'تم إلغاء تسجيل الدخول من Google.' : `رفض Google طلب الربط: ${oauthError}`;
+    return sendOAuthResultPage(res, 400, false, pending.error);
+  }
+  const code = String(req.query.code || '');
+  if (!code) {
+    pending.status = 'error';
+    pending.error = 'لم يعد Google رمز التفويض. أعد المحاولة.';
+    return sendOAuthResultPage(res, 400, false, pending.error);
+  }
+
+  try {
+    const config = loadConfig();
+    const clientId = String(config.googleOAuth?.clientId || '').trim();
+    if (!clientId) {
+      throw new Error('Google OAuth Client ID غير مضبوط. أضفه من إعدادات Gmail.');
+    }
+    const tokens = await exchangeGoogleCode({
+      code,
+      clientId,
+      clientSecret: String(config.googleOAuth?.clientSecret || ''),
+      redirectUri: pending.redirectUri,
+      codeVerifier: pending.codeVerifier,
+    });
+    let email = emailFromIdToken(tokens.id_token);
+    if (!email) email = await fetchGoogleUserEmail(tokens.access_token);
+    email = String(email || '').trim().toLowerCase();
+    if (!email || !isValidEmail(email)) {
+      throw new Error('تعذر معرفة عنوان Gmail المرتبط. أعد المحاولة.');
+    }
+    if (email !== pending.email.toLowerCase()) {
+      throw new Error(`الحساب المختار (${email}) لا يطابق البريد المطلوب (${pending.email}). أعد المحاولة واختر الحساب الصحيح.`);
+    }
+    const oauthData = {
+      refreshToken: tokens.refresh_token || '',
+      accessToken: tokens.access_token || '',
+      expiresAt: Date.now() + Math.max(60, Number(tokens.expires_in) || 3600) * 1000,
+      scope: tokens.scope || '',
+      tokenType: tokens.token_type || 'Bearer',
+      connectedAt: nowIso(),
+      refreshedAt: null,
+    };
+    let mb;
+    if (pending.purpose === 'add') {
+      if (!oauthData.refreshToken) {
+        throw new Error('لم يعد Google رمز تحديث دائم (refresh token). أعد المحاولة وتأكد من الموافقة على الوصول دون اتصال.');
+      }
+      if (config.mailboxes.some((m) => m.email.toLowerCase() === email)) {
+        throw new Error('هذه العلبة مضافة بالفعل. استخدم زر «إعادة الربط عبر Google» من قائمة العلبة.');
+      }
+      if (config.mailboxes.length >= 12) {
+        throw new Error('الحد الأقصى هو 12 علبة بريد.');
+      }
+      mb = mailboxDefaults({
+        email,
+        authType: 'oauth',
+        appPassword: '',
+        oauth: oauthData,
+        displayName: pending.displayName || email.split('@')[0],
+        fetchLimit: pending.fetchLimit || 20,
+        autoSyncMin: pending.autoSyncMin ?? 2,
+      });
+      config.mailboxes.push(mb);
+    } else {
+      mb = config.mailboxes.find((m) => m.id === pending.mailboxId);
+      if (!mb) throw new Error('علبة البريد لم تعد موجودة.');
+      if (!oauthData.refreshToken) oauthData.refreshToken = mb.oauth?.refreshToken || '';
+      if (!oauthData.refreshToken) {
+        throw new Error('لم يعد Google رمز تحديث دائم (refresh token). أعد المحاولة وتأكد من الموافقة على الوصول دون اتصال.');
+      }
+      mb.authType = 'oauth';
+      mb.appPassword = '';
+      mb.oauth = oauthData;
+      mb.lastSyncError = null;
+      mb.verifiedAt = null;
+    }
+    saveConfig();
+    pending.status = 'success';
+    pending.mailboxId = mb.id;
+    pending.email = email;
+    return sendOAuthResultPage(
+      res,
+      200,
+      true,
+      `تم ربط ${email} بتطبيق Boite Mail بنجاح. يمكنك إغلاق هذه الصفحة والعودة إلى التطبيق.`,
+    );
+  } catch (err) {
+    pending.status = 'error';
+    pending.error = err?.message || 'تعذر إتمام ربط Google.';
+    console.warn('[oauth] فشل ربط Google:', pending.error);
+    return sendOAuthResultPage(res, 400, false, pending.error);
+  }
+});
+
+app.get('/api/oauth/google/status', requireAuth, (req, res) => {
+  cleanupPendingGoogleOAuth();
+  const pending = pendingGoogleOAuth.get(String(req.query.state || ''));
+  if (!pending) {
+    return res.json({ ok: true, status: 'expired', error: 'انتهت صلاحية طلب الربط عبر Google. ابدأ من جديد.' });
+  }
+  if (pending.status === 'pending') {
+    return res.json({ ok: true, status: 'pending' });
+  }
+  if (pending.status === 'error') {
+    return res.json({ ok: true, status: 'error', error: pending.error || 'تعذر ربط Google.' });
+  }
+  const config = loadConfig();
+  const mb = config.mailboxes.find((m) => m.id === pending.mailboxId);
+  return res.json({
+    ok: true,
+    status: 'success',
+    email: pending.email,
+    mailbox: mb ? publicMailbox(mb) : null,
+    settings: publicSettings(config),
+  });
+});
+
+app.post('/api/oauth/google/cancel', requireAuth, (req, res) => {
+  const state = String(req.body?.state || '');
+  if (state) pendingGoogleOAuth.delete(state);
+  res.json({ ok: true });
+});
+
 /* ----------------------------- Mailbox settings -------------------------- */
 
 app.post('/api/mailboxes', requireAuth, (req, res) => {
@@ -2106,6 +2471,7 @@ app.put('/api/mailboxes/:id', requireAuth, (req, res) => {
   if (!mb) return res.status(404).json({ error: 'علبة البريد غير موجودة.' });
   const body = req.body || {};
   let credentialsChanged = false;
+  const newPassword = typeof body.appPassword === 'string' ? body.appPassword.replace(/\s+/g, '') : '';
 
   if (body.email !== undefined) {
     const email = String(body.email).trim().toLowerCase();
@@ -2114,12 +2480,18 @@ app.put('/api/mailboxes/:id', requireAuth, (req, res) => {
       return res.status(409).json({ error: 'هذه العلبة مضافة بالفعل.' });
     }
     if (email !== mb.email.toLowerCase()) {
+      if (mb.authType === 'oauth' && !newPassword) {
+        return res.status(400).json({ error: 'لا يمكن تغيير بريد علبة مرتبطة عبر Google OAuth. استخدم بريد الحساب نفسه أو احذف العلبة وأضفها من جديد.' });
+      }
       mb.email = email;
       credentialsChanged = true;
     }
   }
-  if (typeof body.appPassword === 'string' && body.appPassword.trim()) {
-    mb.appPassword = body.appPassword.replace(/\s+/g, '');
+  if (newPassword) {
+    // Saving a new app password switches the mailbox back to the legacy method.
+    mb.authType = 'appPassword';
+    mb.oauth = null;
+    mb.appPassword = newPassword;
     credentialsChanged = true;
   }
   if (body.displayName !== undefined) {
@@ -2144,8 +2516,11 @@ app.delete('/api/mailboxes/:id', requireAuth, (req, res) => {
   if (syncState.runningIds.has(req.params.id)) {
     return res.status(409).json({ error: 'لا يمكن حذف العلبة أثناء جريان المزامنة. انتظر انتهاءها.' });
   }
-  config.mailboxes.splice(idx, 1);
+  const [removed] = config.mailboxes.splice(idx, 1);
   saveConfig();
+  if (removed?.authType === 'oauth' && removed.oauth?.refreshToken) {
+    void revokeGoogleToken(removed.oauth.refreshToken);
+  }
   res.json({ ok: true, settings: publicSettings(config) });
 });
 
@@ -2154,7 +2529,8 @@ app.post('/api/mailboxes/:id/test', requireAuth, async (req, res) => {
   const mb = config.mailboxes.find((m) => m.id === req.params.id);
   if (!mb) return res.status(404).json({ error: 'علبة البريد غير موجودة.' });
   try {
-    await testGmailConnection({ email: mb.email, appPassword: mb.appPassword });
+    const auth = await mailboxMailAuth(mb, config);
+    await testGmailConnection({ ...auth });
     mb.verifiedAt = nowIso();
     mb.lastSyncError = null;
     saveConfig();

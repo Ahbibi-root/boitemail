@@ -110,8 +110,11 @@ export interface ArchiveItem {
 export interface MailboxSettings {
   id: string;
   email: string;
+  authType: 'appPassword' | 'oauth' | string;
   displayName: string;
   hasPassword: boolean;
+  hasOAuth: boolean;
+  oauthConnectedAt: string | null;
   fetchLimit: number;
   autoSyncMin: number;
   verifiedAt: string | null;
@@ -121,6 +124,13 @@ export interface MailboxSettings {
   lastAdded: number;
   createdAt: string | null;
   syncing: boolean;
+}
+
+export interface GoogleOAuthSettings {
+  clientId: string;
+  hasClientSecret: boolean;
+  redirectUri: string;
+  configured: boolean;
 }
 
 export interface AiProviderSettings {
@@ -194,6 +204,7 @@ export interface SupabaseSettings {
 
 export interface Settings {
   mailboxes: MailboxSettings[];
+  googleOAuth: GoogleOAuthSettings;
   ai: {
     activeProvider: string;
     providers: Record<string, AiProviderSettings>;

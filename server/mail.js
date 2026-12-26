@@ -8,24 +8,35 @@ function normalizePassword(pass) {
   return String(pass || '').replace(/[\s\u00a0\u200f\u200e]+/g, '');
 }
 
-function validateCredentials({ email, appPassword }) {
+function validateCredentials({ email, appPassword, accessToken, authType }) {
   const cleanEmail = String(email || '').trim();
-  const cleanPass = normalizePassword(appPassword);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     throw new Error('عنوان Gmail غير صالح. أدخل عنوانًا مثل nom@gmail.com.');
   }
+  const useOAuth = authType === 'oauth' || Boolean(accessToken);
+  if (useOAuth) {
+    const token = String(accessToken || '').trim();
+    if (!token) {
+      throw new Error('ربط Google OAuth غير مكتمل. أعد الربط عبر Google من إعدادات العلبة.');
+    }
+    return { email: cleanEmail, accessToken: token, mode: 'oauth' };
+  }
+  const cleanPass = normalizePassword(appPassword);
   if (!cleanPass) {
     throw new Error('أدخل كلمة مرور التطبيق الخاصة بحساب Gmail.');
   }
-  return { email: cleanEmail, password: cleanPass };
+  return { email: cleanEmail, password: cleanPass, mode: 'appPassword' };
 }
 
-function friendlyMailError(err, phase = 'mail') {
+function friendlyMailError(err, phase = 'mail', mode = 'appPassword') {
   const raw = String(err?.responseText || err?.message || err || '');
   const code = String(err?.code || err?.serverResponseCode || '');
   const lower = raw.toLowerCase();
 
-  if (/auth|invalid login|invalid credentials|username and password not accepted|badcredentials|eauth/i.test(`${code} ${lower}`)) {
+  if (/auth|invalid login|invalid credentials|username and password not accepted|badcredentials|eauth|invalid_grant|xoauth/i.test(`${code} ${lower}`)) {
+    if (mode === 'oauth') {
+      return new Error('تعذر التحقق من ربط Google OAuth مع Gmail. أعد الربط عبر Google من إعدادات العلبة ثم أعد المحاولة.');
+    }
     return new Error(
       'رفض خادم Gmail بيانات الدخول. تأكد من عنوان Gmail، ومن استعمال كلمة مرور التطبيق المكوّنة من 16 حرفًا (وليس كلمة مرور الحساب العادية)، ومن تفعيل التحقق بخطوتين.',
     );
@@ -34,18 +45,24 @@ function friendlyMailError(err, phase = 'mail') {
     return new Error('تعذر الاتصال بخادم Gmail. تحقق من اتصال الإنترنت ثم أعد المحاولة.');
   }
   if (/535|534|530|authentication/i.test(raw)) {
+    if (mode === 'oauth') {
+      return new Error('رفض خادم Gmail ربط Google OAuth. أعد الربط عبر Google من إعدادات العلبة.');
+    }
     return new Error('رفض خادم Gmail بيانات الدخول. تحقق من كلمة مرور التطبيق ومن تفعيل التحقق بخطوتين.');
   }
   const phaseLabel = phase === 'smtp' ? 'إرسال البريد' : phase === 'imap' ? 'قراءة البريد' : 'الاتصال بخادم Gmail';
   return new Error(`تعذر ${phaseLabel}: ${raw.slice(0, 260) || 'خطأ غير معروف'}`);
 }
 
-function createImapClient(email, password) {
+function createImapClient(email, { password, accessToken } = {}) {
+  const auth = accessToken
+    ? { user: email, accessToken }
+    : { user: email, pass: password };
   const client = new ImapFlow({
     host: 'imap.gmail.com',
     port: 993,
     secure: true,
-    auth: { user: email, pass: password },
+    auth,
     logger: false,
     tls: { rejectUnauthorized: true },
     connectionTimeout: 15000,
@@ -58,21 +75,24 @@ function createImapClient(email, password) {
   return client;
 }
 
-function createTransporter(email, password) {
+function createTransporter(email, { password, accessToken } = {}) {
+  const auth = accessToken
+    ? { type: 'OAuth2', user: email, accessToken }
+    : { user: email, pass: password };
   return nodemailer.createTransport({
     host: 'smtp.gmail.com',
     port: 465,
     secure: true,
-    auth: { user: email, pass: password },
+    auth,
     connectionTimeout: 15000,
     greetingTimeout: 15000,
     socketTimeout: 35000,
   });
 }
 
-export async function testGmailConnection({ email, appPassword }) {
-  const creds = validateCredentials({ email, appPassword });
-  const client = createImapClient(creds.email, creds.password);
+export async function testGmailConnection({ email, appPassword, accessToken, authType }) {
+  const creds = validateCredentials({ email, appPassword, accessToken, authType });
+  const client = createImapClient(creds.email, creds);
   let connected = false;
   try {
     await client.connect();
@@ -81,14 +101,14 @@ export async function testGmailConnection({ email, appPassword }) {
     connected = false;
   } catch (err) {
     if (connected) await client.logout().catch(() => {});
-    throw friendlyMailError(err, 'imap');
+    throw friendlyMailError(err, 'imap', creds.mode);
   }
 
-  const transporter = createTransporter(creds.email, creds.password);
+  const transporter = createTransporter(creds.email, creds);
   try {
     await transporter.verify();
   } catch (err) {
-    throw friendlyMailError(err, 'smtp');
+    throw friendlyMailError(err, 'smtp', creds.mode);
   } finally {
     transporter.close();
   }
@@ -186,10 +206,10 @@ async function parseMessage(msg) {
  * Fetch recent and unread INBOX messages (read-only). Returns parsed records
  * and the highest UID seen; the caller decides which ones are new.
  */
-export async function fetchRecentAndUnread({ email, appPassword, limit = 20 }) {
-  const creds = validateCredentials({ email, appPassword });
+export async function fetchRecentAndUnread({ email, appPassword, accessToken, authType, limit = 20 }) {
+  const creds = validateCredentials({ email, appPassword, accessToken, authType });
   const safeLimit = Math.min(60, Math.max(5, Number(limit) || 20));
-  const client = createImapClient(creds.email, creds.password);
+  const client = createImapClient(creds.email, creds);
   let connected = false;
   let loggedOut = false;
   try {
@@ -240,7 +260,7 @@ export async function fetchRecentAndUnread({ email, appPassword, limit = 20 }) {
     return { records, maxUid, total };
   } catch (err) {
     if (connected && !loggedOut) await client.logout().catch(() => {});
-    throw friendlyMailError(err, 'imap');
+    throw friendlyMailError(err, 'imap', creds.mode);
   }
 }
 
@@ -254,8 +274,20 @@ export function selectRecordsToImport(records, lastUid) {
   });
 }
 
-export async function sendViaGmail({ email, appPassword, displayName, to, subject, body, inReplyTo, references, attachments = [] }) {
-  const creds = validateCredentials({ email, appPassword });
+export async function sendViaGmail({
+  email,
+  appPassword,
+  accessToken,
+  authType,
+  displayName,
+  to,
+  subject,
+  body,
+  inReplyTo,
+  references,
+  attachments = [],
+}) {
+  const creds = validateCredentials({ email, appPassword, accessToken, authType });
   const recipient = String(to || '').trim();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
     throw new Error('عنوان المستلم غير صالح.');
@@ -272,7 +304,7 @@ export async function sendViaGmail({ email, appPassword, displayName, to, subjec
       contentType: a.contentType || undefined,
     }));
 
-  const transporter = createTransporter(creds.email, creds.password);
+  const transporter = createTransporter(creds.email, creds);
   try {
     const fromName = String(displayName || '').trim() || creds.email.split('@')[0];
     const info = await transporter.sendMail({
@@ -291,7 +323,7 @@ export async function sendViaGmail({ email, appPassword, displayName, to, subjec
       attachmentsCount: safeAttachments.length,
     };
   } catch (err) {
-    throw friendlyMailError(err, 'smtp');
+    throw friendlyMailError(err, 'smtp', creds.mode);
   } finally {
     transporter.close();
   }

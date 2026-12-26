@@ -5,6 +5,7 @@ import type {
   CategoryId,
   DraftResult,
   Email,
+  MailboxSettings,
   NotificationItem,
   NotifyResult,
   SendResult,
@@ -208,6 +209,40 @@ export const api = {
       `/api/settings/ai/${encodeURIComponent(providerId)}/test`,
       jsonBody(payload),
     ),
+
+  /* --------------------------------- OAuth --------------------------------- */
+
+  saveGoogleOAuth: (payload: { clientId?: string; clientSecret?: string; clearClientSecret?: boolean }) =>
+    request<{ ok: boolean; settings: Settings }>('/api/settings/google-oauth', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  startGoogleOAuth: (payload: {
+    purpose?: 'add' | 'reconnect';
+    email?: string;
+    mailboxId?: string;
+    displayName?: string;
+    fetchLimit?: number;
+    autoSyncMin?: number;
+  }) =>
+    request<{ ok: boolean; state: string; url: string; redirectUri: string }>(
+      '/api/oauth/google/start',
+      jsonBody(payload),
+    ),
+
+  googleOAuthStatus: (state: string) =>
+    request<{
+      ok: boolean;
+      status: 'pending' | 'success' | 'error' | 'expired';
+      error?: string;
+      email?: string;
+      mailbox?: MailboxSettings | null;
+      settings?: Settings;
+    }>(`/api/oauth/google/status?state=${encodeURIComponent(state)}`),
+
+  cancelGoogleOAuth: (state: string) =>
+    request<{ ok: boolean }>('/api/oauth/google/cancel', jsonBody({ state })),
 
   /* -------------------------------- mailboxes ------------------------------ */
 

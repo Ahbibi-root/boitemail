@@ -24,6 +24,10 @@ export function defaultConfig() {
   }
   return {
     mailboxes: [],
+    googleOAuth: {
+      clientId: '',
+      clientSecret: '',
+    },
     ai: {
       activeProvider: 'local',
       providers,
@@ -46,7 +50,9 @@ export function mailboxDefaults(overrides = {}) {
   return {
     id: `mbx-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     email: '',
+    authType: 'appPassword',
     appPassword: '',
+    oauth: null,
     displayName: '',
     fetchLimit: 20,
     autoSyncMin: 2,
