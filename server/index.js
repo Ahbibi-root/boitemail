@@ -1755,6 +1755,21 @@ app.delete('/api/archive/:id', requireAuth, (req, res) => {
 
 function normalizeSenderEmail(v){ return String(v||'').trim().toLowerCase(); }
 
+function cleanSenderText(v, max){
+  return String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function senderFieldsFromBody(body){
+  const src = body && typeof body === 'object' ? body : {};
+  const out = {};
+  if(src.name !== undefined) out.name = cleanSenderText(src.name, 120);
+  if(src.phone !== undefined) out.phone = cleanSenderText(src.phone, 40);
+  if(src.company !== undefined) out.company = cleanSenderText(src.company, 160);
+  if(src.department !== undefined) out.department = cleanSenderText(src.department, 120);
+  if(src.notes !== undefined) out.notes = cleanSenderText(src.notes, 300);
+  return out;
+}
+
 function senderSuggestions(db){
   const registered = new Set((db.senders||[]).map(s=>normalizeSenderEmail(s.email)).filter(Boolean));
   const seen = new Map();
@@ -1791,11 +1806,12 @@ app.post('/api/senders', requireAuth, (req, res) => {
   const email = normalizeSenderEmail(req.body?.email);
   if(!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'بريد المرسل غير صالح.' });
   if(!Array.isArray(db.senders)) db.senders = [];
+  const fields = senderFieldsFromBody(req.body);
   const existing = db.senders.find(s => normalizeSenderEmail(s.email) === email);
   if(existing){
-    if(req.body?.name !== undefined) existing.name = String(req.body.name||'').trim().slice(0,120);
-    if(req.body?.company !== undefined) existing.company = String(req.body.company||'').trim().slice(0,160);
-    if(req.body?.notes !== undefined) existing.notes = String(req.body.notes||'').trim().slice(0,300);
+    Object.assign(existing, fields);
+    existing.phone = existing.phone || '';
+    existing.department = existing.department || '';
     existing.updatedAt = nowIso();
     saveDb();
     return res.json({ sender: existing, created:false });
@@ -1803,15 +1819,41 @@ app.post('/api/senders', requireAuth, (req, res) => {
   const sender = {
     id: newId('snd'),
     email,
-    name: String(req.body?.name || '').trim().slice(0,120),
-    company: String(req.body?.company || '').trim().slice(0,160),
-    notes: String(req.body?.notes || '').trim().slice(0,300),
+    name: fields.name || '',
+    phone: fields.phone || '',
+    company: fields.company || '',
+    department: fields.department || '',
+    notes: fields.notes || '',
     createdAt: nowIso(),
     updatedAt: nowIso(),
   };
   db.senders.push(sender);
   saveDb();
   res.json({ sender, created:true });
+});
+
+// Edit all sender details (email, name, phone, insurance company, department).
+app.patch('/api/senders/:id', requireAuth, (req, res) => {
+  const db = loadDb();
+  if(!Array.isArray(db.senders)) db.senders = [];
+  const sender = db.senders.find(s => s.id === req.params.id);
+  if(!sender) return res.status(404).json({ error: 'المرسل غير موجود.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  let nextEmail = sender.email;
+  if(body.email !== undefined){
+    nextEmail = normalizeSenderEmail(body.email);
+    if(!nextEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) return res.status(400).json({ error: 'بريد المرسل غير صالح.' });
+    const clash = db.senders.find(s => s.id !== sender.id && normalizeSenderEmail(s.email) === nextEmail);
+    if(clash) return res.status(409).json({ error: 'يوجد مرسل مسجل بهذا البريد الإلكتروني بالفعل.' });
+  }
+  const fields = senderFieldsFromBody(body);
+  Object.assign(sender, fields);
+  sender.email = nextEmail;
+  sender.phone = sender.phone || '';
+  sender.department = sender.department || '';
+  sender.updatedAt = nowIso();
+  saveDb();
+  res.json({ sender });
 });
 
 app.delete('/api/senders/:id', requireAuth, (req, res) => {

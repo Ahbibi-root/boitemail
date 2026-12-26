@@ -67,6 +67,16 @@ export function InboxPage() {
 
   const unreadCount = emails.filter((e) => !e.isRead).length;
   const importantCount = emails.filter((e) => e.priority === 'urgent' || e.priority === 'high').length;
+  const lastSyncAt = useMemo(() => {
+    const stamps = [
+      ...Object.values(sync?.mailboxes || {}).map((m) => m.lastSyncAt),
+      ...(settings.mailboxes || []).map((m) => m.lastSyncAt),
+    ]
+      .filter((v): v is string => Boolean(v))
+      .map((v) => new Date(v).getTime())
+      .filter((t) => Number.isFinite(t));
+    return stamps.length ? new Date(Math.max(...stamps)).toISOString() : null;
+  }, [sync, settings.mailboxes]);
   const patchLocal = (id: string, fn: (e: Email) => Email) => setEmails((prev) => prev.map((e) => (e.id === id ? fn(e) : e)));
   const setBusyFor = (id: string, v: string | null) => setBusy((p) => ({ ...p, [id]: v }));
 
@@ -148,6 +158,10 @@ export function InboxPage() {
           <span className="eyebrow">مساحة عمل البريد القانوني</span>
           <h1>البريد الوارد</h1>
           <p className="page-sub">{emails.length} رسالة · {unreadCount} غير مقروءة{importantCount > 0 ? ` · ${importantCount} مستعجلة أو ذات أولوية` : ''}{sortBy === 'priority' ? ' · مرتّبة حسب الأولوية' : ''}</p>
+          <p className="last-sync-line">
+            <Clock size={13} /> آخر مزامنة: <strong>{lastSyncAt ? formatDateTime(lastSyncAt) : 'لم تتم المزامنة بعد'}</strong>
+            {syncing && <span className="last-sync-busy">• جارٍ المزامنة الآن…</span>}
+          </p>
         </div>
         <div className="head-actions">
           <a className="btn btn-ghost" href="https://mail.google.com/mail/u/0/#inbox" target="_blank" rel="noreferrer"><MailOpen size={16} /> فتح Gmail</a>

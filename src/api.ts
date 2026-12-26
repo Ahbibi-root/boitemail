@@ -72,8 +72,10 @@ function jsonBody(payload: Json): RequestInit {
 
 export const api = {
   listSenders: () => request<{ senders: any[]; suggestions: any[] }>('/api/senders'),
-  saveSender: (payload: { email: string; name?: string; company?: string; notes?: string }) =>
+  saveSender: (payload: { email: string; name?: string; phone?: string; company?: string; department?: string; notes?: string }) =>
     request<{ sender: any; created: boolean }>('/api/senders', jsonBody(payload)),
+  updateSender: (id: string, payload: { email?: string; name?: string; phone?: string; company?: string; department?: string; notes?: string }) =>
+    request<{ sender: any }>(`/api/senders/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteSender: (id: string) => request<{ ok: boolean }>(`/api/senders/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   authState: () => request<{ ok: boolean; mode: 'supabase' | 'local'; supabaseEnabled: boolean; hasLocalUsers: boolean; needsSetup: boolean }>('/api/auth/state', {}, { silent401: true }),

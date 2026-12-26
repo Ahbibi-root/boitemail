@@ -1,23 +1,43 @@
-﻿import { useEffect, useMemo, useState } from 'react';
+﻿import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowUpLeft, Building2, Check, Clock, Mail, MailOpen, Plus, Search, Trash2, UserPlus, Users } from 'lucide-react';
+import {
+  ArrowUpLeft, Building2, Check, ChevronDown, Clock, Mail, MailOpen, Pencil, Phone, Plus,
+  Search, Trash2, UserPlus, Users, X,
+} from 'lucide-react';
 import { api } from '../api';
 import { useApp } from '../AppContext';
 import { cn, formatRelative, initials, normalizeArabic, truncate } from '../utils';
 import { CATEGORY_LABELS, CATEGORY_ORDER, PRIORITY_LABELS } from '../constants';
 
 const TONES = ['navy', 'gold', 'green', 'wine', 'teal', 'slate'];
+const NO_COMPANY = 'بدون شركة تأمين';
 
-type SenderRow = { id: string; email: string; name: string; company: string; notes?: string; createdAt?: string };
+type SenderRow = {
+  id: string;
+  email: string;
+  name: string;
+  phone?: string;
+  company: string;
+  department?: string;
+  notes?: string;
+  createdAt?: string;
+  updatedAt?: string;
+};
 type Suggestion = { email: string; name: string; company: string; lastSeen?: string; sampleSubject?: string; count?: number };
+type SenderForm = { id: string | null; email: string; name: string; phone: string; company: string; department: string };
 
 export function SendersPage() {
   const { emails, toast } = useApp();
   const [search, setSearch] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [collapsedCompanies, setCollapsedCompanies] = useState<Record<string, boolean>>({});
   const [senders, setSenders] = useState<SenderRow[]>([]);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [loading, setLoading] = useState(false);
+  const [form, setForm] = useState<SenderForm | null>(null);
+  const [formError, setFormError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const formRef = useRef<HTMLDivElement>(null);
 
   const load = async () => {
     setLoading(true);
@@ -34,12 +54,68 @@ export function SendersPage() {
 
   useEffect(() => { void load(); }, []);
 
-  const register = async (s: Suggestion) => {
+  const openForm = (next: SenderForm) => {
+    setForm(next);
+    setFormError('');
+  };
+  const closeForm = () => {
+    setForm(null);
+    setFormError('');
+  };
+  const formOpen = form !== null;
+  useEffect(() => {
+    if (formOpen) formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [formOpen, form?.id]);
+
+  const openAdd = () => openForm({ id: null, email: '', name: '', phone: '', company: '', department: '' });
+  const openEdit = (s: SenderRow) => openForm({
+    id: s.id,
+    email: s.email || '',
+    name: s.name || '',
+    phone: s.phone || '',
+    company: s.company || '',
+    department: s.department || '',
+  });
+  const register = (s: Suggestion) => openForm({
+    id: null,
+    email: s.email || '',
+    name: s.name || '',
+    phone: '',
+    company: s.company || '',
+    department: '',
+  });
+
+  const submitForm = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!form || saving) return;
+    const email = form.email.trim();
+    if (!email) { setFormError('البريد الإلكتروني مطلوب.'); return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setFormError('صيغة البريد الإلكتروني غير صالحة.'); return; }
+    setSaving(true);
+    setFormError('');
+    const payload = {
+      email,
+      name: form.name.trim(),
+      phone: form.phone.trim(),
+      company: form.company.trim(),
+      department: form.department.trim(),
+    };
     try {
-      await api.saveSender({ email: s.email, name: s.name || '', company: s.company || '' });
-      toast('تم حفظ المرسل في السجل.', 'success');
+      if (form.id) {
+        await api.updateSender(form.id, payload);
+        toast('تم تحديث بيانات المرسل.', 'success');
+      } else {
+        await api.saveSender(payload);
+        toast('تم حفظ المرسل في السجل.', 'success');
+      }
+      setForm(null);
       await load();
-    } catch (e: any) { toast(e?.message || 'تعذر حفظ المرسل.', 'error'); }
+    } catch (err: any) {
+      setFormError(err?.message || 'تعذر حفظ المرسل.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const remove = async (id: string) => {
@@ -47,6 +123,46 @@ export function SendersPage() {
     try { await api.deleteSender(id); setSenders((list) => list.filter((x) => x.id !== id)); await load(); }
     catch (e: any) { toast(e?.message || 'تعذر الحذف.', 'error'); }
   };
+
+  const query = normalizeArabic(search.trim());
+
+  const companyOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of senders) { const c = (s.company || '').trim(); if (c) set.add(c); }
+    for (const s of suggestions) { const c = (s.company || '').trim(); if (c) set.add(c); }
+    for (const e of emails) { const c = (e.company || '').trim(); if (c && c !== 'غير محدد') set.add(c); }
+    return [...set].sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [senders, suggestions, emails]);
+
+  // Registered senders are listed under their insurance company name.
+  const senderGroups = useMemo(() => {
+    const map = new Map<string, SenderRow[]>();
+    for (const s of senders) {
+      if (query) {
+        const hay = normalizeArabic([s.name, s.email, s.phone || '', s.company || '', s.department || ''].join(' '));
+        if (!hay.includes(query)) continue;
+      }
+      const company = (s.company || '').trim() || NO_COMPANY;
+      const list = map.get(company);
+      if (list) list.push(s);
+      else map.set(company, [s]);
+    }
+    return [...map.entries()]
+      .map(([company, list]) => ({
+        company,
+        senders: list.slice().sort((a, b) => (a.name || a.email).localeCompare(b.name || b.email, 'ar')),
+      }))
+      .sort((a, b) => {
+        if (a.company === NO_COMPANY && b.company !== NO_COMPANY) return 1;
+        if (b.company === NO_COMPANY && a.company !== NO_COMPANY) return -1;
+        return a.company.localeCompare(b.company, 'ar');
+      });
+  }, [senders, query]);
+
+  const visibleSuggestions = useMemo(() => {
+    if (!query) return suggestions;
+    return suggestions.filter((s) => normalizeArabic([s.name, s.email, s.company].join(' ')).includes(query));
+  }, [suggestions, query]);
 
   const groups = useMemo(() => {
     const map = new Map<string, { company: string; emails: typeof emails; contacts: Map<string, { name: string; email: string; role?: string; count: number }>; unread: number; urgent: number; awaitingReply: number; lastDate: string; }>();
@@ -91,7 +207,7 @@ export function SendersPage() {
         <div className="head-actions">
           <div className="search-box search-box-sm">
             <Search size={16} />
-            <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="ابحث عن جهة أو مرسل" />
+            <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="ابحث عن جهة أو مرسل أو هاتف" />
           </div>
         </div>
       </header>
@@ -100,16 +216,63 @@ export function SendersPage() {
         <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:12,flexWrap:'wrap',marginBottom:12}}>
           <div>
             <h3 style={{margin:0,display:'flex',alignItems:'center',gap:8}}><Users size={18} /> سجل المرسلين</h3>
-            <p className="page-sub" style={{margin:'4px 0 0'}}>المرسلون المسجلون يتم تذكّرهم هنا. يمكنك حذف أي مرسل.</p>
+            <p className="page-sub" style={{margin:'4px 0 0'}}>المرسلون المسجلون مجمّعون حسب شركة التأمين. الاسم والهاتف وشركة التأمين والشعبة حقول اختيارية ويمكن تعديل أي مرسل لاحقًا.</p>
           </div>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load()} disabled={loading}>{loading ? '...' : 'تحديث'}</button>
+          <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={openAdd}><Plus size={14} /> إضافة مرسل</button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load()} disabled={loading}>{loading ? '...' : 'تحديث'}</button>
+          </div>
         </div>
 
-        {suggestions.length > 0 && (
+        {form && (
+          <div ref={formRef} className="sender-form-panel">
+            <div className="sender-form-head">
+              <div>
+                <h4>{form.id ? 'تعديل بيانات المرسل' : 'إضافة مرسل إلى السجل'}</h4>
+                <p className="field-hint">البريد الإلكتروني مطلوب فقط، وبقية الحقول اختيارية ويمكن ملؤها الآن أو لاحقًا.</p>
+              </div>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={closeForm} aria-label="إغلاق"><X size={15} /> إلغاء</button>
+            </div>
+            <form onSubmit={submitForm}>
+              <div className="sender-form-grid">
+                <div className="field">
+                  <label htmlFor="sender-email">البريد الإلكتروني *</label>
+                  <input id="sender-email" dir="ltr" type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="sender@example.com" required />
+                </div>
+                <div className="field">
+                  <label htmlFor="sender-name">الاسم</label>
+                  <input id="sender-name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="اختياري" />
+                </div>
+                <div className="field">
+                  <label htmlFor="sender-phone">الهاتف</label>
+                  <input id="sender-phone" dir="ltr" type="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} placeholder="+212..." />
+                </div>
+                <div className="field">
+                  <label htmlFor="sender-company">شركة التأمين</label>
+                  <input id="sender-company" value={form.company} onChange={(e) => setForm({ ...form, company: e.target.value })} placeholder="اختياري" list="sender-companies" />
+                  <datalist id="sender-companies">
+                    {companyOptions.map((c) => <option key={c} value={c} />)}
+                  </datalist>
+                </div>
+                <div className="field">
+                  <label htmlFor="sender-department">الشعبة</label>
+                  <input id="sender-department" value={form.department} onChange={(e) => setForm({ ...form, department: e.target.value })} placeholder="الشعبة / القسم (اختياري)" />
+                </div>
+              </div>
+              {formError && <div className="form-error">{formError}</div>}
+              <div className="form-actions">
+                <button className="btn btn-primary btn-sm" type="submit" disabled={saving}>{saving ? 'جارٍ الحفظ…' : form.id ? 'حفظ التعديلات' : 'حفظ المرسل'}</button>
+                <button className="btn btn-ghost btn-sm" type="button" onClick={closeForm} disabled={saving}>إلغاء</button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {visibleSuggestions.length > 0 && (
           <div style={{marginBottom:14}}>
             <div style={{fontSize:13,fontWeight:700,marginBottom:8,color:'#7a5b12'}}>مرسلون جدد مقترحون (غير مسجلين)</div>
             <div style={{display:'grid',gap:8}}>
-              {suggestions.slice(0,8).map((s) => (
+              {visibleSuggestions.slice(0, 8).map((s) => (
                 <div key={s.email} style={{display:'flex',alignItems:'center',gap:10,padding:'10px 12px',border:'1px solid #eadfbf',background:'#fffaf0',borderRadius:10,flexWrap:'wrap'}}>
                   <span className="contact-avatar">{initials(s.name || s.email)}</span>
                   <div style={{minWidth:0,flex:1}}>
@@ -117,7 +280,7 @@ export function SendersPage() {
                     <div style={{fontSize:12,color:'#6b7280'}} dir="ltr">{s.email}</div>
                     <div style={{fontSize:12,color:'#6b7280'}}>{s.company || 'جهة غير محددة'}{s.count ? ` • ${s.count} رسالة` : ''}</div>
                   </div>
-                  <button type="button" className="btn btn-primary btn-sm" onClick={() => void register(s)}><UserPlus size={14} /> تسجيل</button>
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => register(s)}><UserPlus size={14} /> تسجيل</button>
                 </div>
               ))}
             </div>
@@ -125,22 +288,56 @@ export function SendersPage() {
         )}
 
         <div>
-          <div style={{fontSize:13,fontWeight:700,marginBottom:8}}>المسجلون ({senders.length})</div>
+          <div style={{fontSize:13,fontWeight:700,marginBottom:8}}>المسجلون ({senders.length}){query ? ` — النتائج (${senderGroups.reduce((n, g) => n + g.senders.length, 0)})` : ''}</div>
           {senders.length === 0 ? (
-            <div style={{fontSize:13,color:'#6b7280',padding:'8px 0'}}>لا يوجد مرسلون مسجلون بعد. سجّل من الاقتراحات أعلاه.</div>
+            <div style={{fontSize:13,color:'#6b7280',padding:'8px 0'}}>لا يوجد مرسلون مسجلون بعد. أضف مرسلًا جديدًا أو سجّل من الاقتراحات أعلاه.</div>
+          ) : senderGroups.length === 0 ? (
+            <div style={{fontSize:13,color:'#6b7280',padding:'8px 0'}}>لا يوجد مرسلون مسجلون مطابقون للبحث.</div>
           ) : (
-            <div style={{display:'grid',gap:8}}>
-              {senders.map((s) => (
-                <div key={s.id} style={{display:'flex',alignItems:'center',gap:10,padding:'10px 12px',border:'1px solid var(--line,#e5e7eb)',borderRadius:10,flexWrap:'wrap'}}>
-                  <span className="contact-avatar">{initials(s.name || s.email)}</span>
-                  <div style={{minWidth:0,flex:1}}>
-                    <div style={{fontWeight:600}}>{s.name || s.email} <span className="tag" style={{marginInlineStart:6}}><Check size={11} /> مسجل</span></div>
-                    <div style={{fontSize:12,color:'#6b7280'}} dir="ltr">{s.email}</div>
-                    <div style={{fontSize:12,color:'#6b7280'}}>{s.company || '—'}</div>
-                  </div>
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => void remove(s.id)}><Trash2 size={14} /> حذف</button>
-                </div>
-              ))}
+            <div className="sender-registry-groups">
+              {senderGroups.map((grp) => {
+                const isCollapsed = Boolean(collapsedCompanies[grp.company]);
+                return (
+                  <section key={grp.company} className="sender-registry-group">
+                    <button
+                      type="button"
+                      className="sender-group-head"
+                      onClick={() => setCollapsedCompanies((p) => ({ ...p, [grp.company]: !p[grp.company] }))}
+                      aria-expanded={!isCollapsed}
+                    >
+                      <span className="sender-group-icon"><Building2 size={15} /></span>
+                      <strong>{grp.company}</strong>
+                      <span className="sender-group-count">{grp.senders.length}</span>
+                      <ChevronDown size={16} className={cn('sender-group-chev', isCollapsed && 'collapsed')} />
+                    </button>
+                    {!isCollapsed && (
+                      <div className="sender-registry-list">
+                        {grp.senders.map((s) => (
+                          <div key={s.id} className="sender-registry-row">
+                            <span className="contact-avatar">{initials(s.name || s.email)}</span>
+                            <div className="sender-registry-main">
+                              <div className="sender-registry-title">
+                                <strong>{s.name || s.email}</strong>
+                                <span className="tag"><Check size={11} /> مسجل</span>
+                              </div>
+                              <div className="sender-registry-meta">
+                                <span dir="ltr"><Mail size={12} /> {s.email}</span>
+                                {s.phone && <a href={`tel:${s.phone.replace(/[^\d+]/g, '')}`} dir="ltr"><Phone size={12} /> {s.phone}</a>}
+                                {s.department && <span><Users size={12} /> الشعبة: {s.department}</span>}
+                                {!s.phone && !s.department && <em>لا توجد بيانات إضافية</em>}
+                              </div>
+                            </div>
+                            <div className="sender-registry-actions">
+                              <button type="button" className="btn btn-ghost btn-sm" onClick={() => openEdit(s)}><Pencil size={14} /> تعديل المرسل</button>
+                              <button type="button" className="btn btn-ghost btn-sm" onClick={() => void remove(s.id)}><Trash2 size={14} /> حذف</button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
             </div>
           )}
         </div>
