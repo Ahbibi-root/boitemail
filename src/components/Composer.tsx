@@ -5,6 +5,7 @@ import {
   Archive as ArchiveIcon,
   CheckCircle2,
   Copy,
+  Languages,
   Loader2,
   Mail,
   Paperclip,
@@ -72,7 +73,8 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
   }, [suggestions, initialTemplateId]);
 
   const generate = useCallback(
-    async (opts: { quiet?: boolean } = {}) => {
+    async (opts: { quiet?: boolean; language?: 'fr' | 'ar' } = {}) => {
+      const targetLanguage = opts.language || language;
       setDrafting(true);
       setDraftWarning('');
       try {
@@ -80,7 +82,7 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
           tone,
           instructions,
           templateId: templateId || null,
-          language,
+          language: targetLanguage,
         });
         setSubject(res.subject || `رد: ${email.subject || ''}`);
         setBody(res.body || '');
@@ -95,6 +97,15 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
       }
     },
     [email, tone, instructions, templateId, language, toast],
+  );
+
+  const changeLanguage = useCallback(
+    (lang: 'fr' | 'ar') => {
+      if (lang === language || drafting) return;
+      setLanguage(lang);
+      void generate({ language: lang });
+    },
+    [language, drafting, generate],
   );
 
   useEffect(() => {
@@ -279,6 +290,35 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
           <>
             <div className="composer-body">
               <aside className="composer-controls">
+                <div className="field">
+                  <label><Languages size={14} /> لغة الرد المقترح</label>
+                  <div className="lang-switch" role="group" aria-label="لغة الرد المقترح">
+                    <button
+                      type="button"
+                      className={cn('lang-btn', language === 'fr' && 'active')}
+                      onClick={() => changeLanguage('fr')}
+                      disabled={drafting || sending}
+                      aria-pressed={language === 'fr'}
+                      title="اقتراح الرد بالفرنسية"
+                    >
+                      Français
+                    </button>
+                    <button
+                      type="button"
+                      className={cn('lang-btn', language === 'ar' && 'active')}
+                      onClick={() => changeLanguage('ar')}
+                      disabled={drafting || sending}
+                      aria-pressed={language === 'ar'}
+                      title="اقتراح الرد بالعربية"
+                    >
+                      العربية
+                    </button>
+                  </div>
+                  <p className="field-hint">
+                    {language === 'fr' ? 'الرد بالفرنسية (Français) — تبديل اللغة يعيد توليد المسودة.' : 'الرد بالعربية — تبديل اللغة يعيد توليد المسودة.'}
+                  </p>
+                </div>
+
                 <div className="field">
                   <label htmlFor="cmp-tone">نبرة الصياغة</label>
                   <select id="cmp-tone" value={tone} onChange={(e) => setTone(e.target.value as ToneId)}>

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle, ArrowLeft, BellRing, Building2, CalendarClock, Check, CheckCheck,
-  ChevronLeft, ChevronRight, Clock, FileText, Inbox, Loader2, Mail, MailOpen,
+  ChevronLeft, ChevronRight, Clock, FileText, Inbox, ListChecks, Loader2, Mail, MailOpen,
   Paperclip, RefreshCw, Reply, Search, Send, Sparkles, Trash2, X,
 } from 'lucide-react';
 import { api } from '../api';
@@ -51,7 +51,7 @@ export function InboxPage() {
       if (importantOnly && e.priority !== 'urgent' && e.priority !== 'high') return false;
       if (onlyUnread && e.isRead) return false;
       if (!q) return true;
-      const hay = normalizeArabic([e.subject, e.from?.name, e.from?.email, e.company, e.clientName, e.claimNumber, e.summary, e.body].filter(Boolean).join(' '));
+      const hay = normalizeArabic([e.subject, e.from?.name, e.from?.email, e.company, e.clientName, e.claimNumber, e.summary, e.body, ...(e.instructions || []), ...(e.attachments || []).flatMap((a) => [a.filename, a.summary])].filter(Boolean).join(' '));
       return hay.includes(q);
     });
     return rows.sort((a, b) => {
@@ -316,6 +316,10 @@ function EmailDetail({ email, busy, onClose, onToggleRead, onToggleReplied, onCa
   const waCurrent = Boolean(waState && waState.key === notificationKey(email));
   const ddiff = deadlineDayDiff(email.deadline);
   const waRelevant = email.priority === 'urgent' && ddiff !== null && ddiff >= 0 && ddiff <= 2;
+  const instructions = email.instructions || [];
+  const otherKeyPoints = (email.keyPoints || []).filter((p) => !instructions.includes(p));
+  const instructionsFromAttachments = email.instructionsSource === 'attachments' || email.instructionsSource === 'both';
+  const hasAnalysis = Boolean(email.summary || otherKeyPoints.length || instructions.length || email.action);
 
   return (
     <div className={cn('detail-card', `pri-${email.priority}`)}>
@@ -359,22 +363,51 @@ function EmailDetail({ email, busy, onClose, onToggleRead, onToggleReplied, onCa
             <div className="section-title"><Paperclip size={16} /><h3>المرفقات ({email.attachments.length})</h3></div>
             <ul className="attachments-list">
               {email.attachments.map((a) => (
-                <li key={a.id}><button type="button" className="attachment-card" onClick={() => onPreviewAttachment(a.id)}><span className="att-icon"><FileText size={18} /></span><span className="att-meta"><strong>{a.filename}</strong><em>{a.contentType || 'مرفق'}</em></span></button></li>
+                <li key={a.id}>
+                  <button type="button" className="attachment-card" onClick={() => onPreviewAttachment(a.id)}>
+                    <span className="att-icon"><FileText size={18} /></span>
+                    <span className="att-meta">
+                      <strong>{a.filename}</strong>
+                      <em>{a.contentType || 'مرفق'}</em>
+                      {typeof a.extractedChars === 'number' && a.extractedChars >= 25 ? (
+                        <span className="att-extract-note">
+                          <Check size={11} /> تم تحليل المرفق واستخراج النص{a.extractionMethod === 'pdf-ocr' || a.extractionMethod === 'image-ocr' ? ' (OCR)' : ''}
+                        </span>
+                      ) : a.analyzedAt ? (
+                        <span className="att-extract-note warn">
+                          <AlertTriangle size={11} /> {a.extractionWarning || 'لم يُستخرج نص من المرفق'}
+                        </span>
+                      ) : null}
+                      {a.summary && <span className="att-summary-snippet">{a.summary}</span>}
+                    </span>
+                  </button>
+                </li>
               ))}
             </ul>
           </section>
         )}
 
-        {(email.summary || (email.keyPoints && email.keyPoints.length > 0) || email.action) && (
+        {hasAnalysis && (
           <section className="ai-summary control-card">
             <div className="section-title"><Sparkles size={16} /><h3>التحليل</h3></div>
             {email.summary && <p className="summary-text">{email.summary}</p>}
-            {email.keyPoints && email.keyPoints.length > 0 && <ul className="key-points">{email.keyPoints.map((p, i) => <li key={i}>{p}</li>)}</ul>}
+            {instructions.length > 0 && (
+              <div>
+                <div className="instructions-head">
+                  <ListChecks size={14} />
+                  التعليمات المستخرجة {instructionsFromAttachments ? 'من المرفقات' : 'من الرسالة'}
+                </div>
+                <ul className="instructions-list">
+                  {instructions.map((tip, i) => <li key={i}>{tip}</li>)}
+                </ul>
+              </div>
+            )}
+            {otherKeyPoints.length > 0 && <ul className="key-points">{otherKeyPoints.map((p, i) => <li key={i}>{p}</li>)}</ul>}
             {email.action && <div className="action-box"><span className="action-label">الإجراء المقترح:</span><p>{email.action}</p></div>}
             <button type="button" className="btn btn-soft btn-block" onClick={onAnalyze} disabled={busy === 'analyze'} style={{marginTop:10}}>{busy === 'analyze' ? <Loader2 size={15} className="spin" /> : <Sparkles size={15} />} إعادة التحليل</button>
           </section>
         )}
-        {!email.summary && !(email.keyPoints && email.keyPoints.length > 0) && !email.action && (
+        {!hasAnalysis && (
           <section className="control-card">
             <div className="section-title"><Sparkles size={16} /><h3>التحليل</h3></div>
             <p className="wa-muted">لم يتم التحليل بعد.</p>

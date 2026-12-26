@@ -20,6 +20,10 @@ export interface Attachment {
   summarySource: 'ai' | 'local' | 'manual' | null;
   summaryProvider: string | null;
   summarizedAt: string | null;
+  extractedChars?: number;
+  extractionMethod?: string | null;
+  extractionWarning?: string | null;
+  analyzedAt?: string | null;
 }
 
 export interface EmailWhatsAppState {
@@ -59,9 +63,12 @@ export interface Email {
   deadline?: string | null;
   action?: string;
   keyPoints?: string[];
+  instructions?: string[];
+  instructionsSource?: 'attachments' | 'both' | 'message' | string | null;
   summary?: string;
   company?: string;
   attachments: Attachment[];
+  attachmentAnalysis?: { total: number; analyzed: number; withText: number };
   analysisSource?: 'local' | 'ai' | string;
   analyzedAt?: string;
   analysisWarning?: string | null;
@@ -292,6 +299,7 @@ export interface DraftResult {
   body: string;
   source: 'ai' | 'local' | string;
   provider: string | null;
+  language?: 'ar' | 'fr';
   warning?: string | null;
 }
 

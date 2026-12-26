@@ -53,6 +53,7 @@ import {
   attachmentExists,
   newAttachmentId,
 } from './attachments.js';
+import { extractAttachmentText, MAX_EXTRACT_CHARS } from './extract.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -308,14 +309,28 @@ function publicAttachment(att) {
     summarySource: att.summarySource || null,
     summaryProvider: att.summaryProvider || null,
     summarizedAt: att.summarizedAt || null,
+    extractedChars: att.extractedChars || 0,
+    extractionMethod: att.extractionMethod || null,
+    extractionWarning: att.extractionWarning || null,
+    analyzedAt: att.analyzedAt || null,
+  };
+}
+
+function attachmentAnalysisSummary(attachments = []) {
+  const list = Array.isArray(attachments) ? attachments : [];
+  return {
+    total: list.length,
+    analyzed: list.filter((a) => Boolean(a && a.analyzedAt)).length,
+    withText: list.filter((a) => Number(a?.extractedChars || 0) >= 25).length,
   };
 }
 
 function publicEmail(email) {
-  const { attachments, ...rest } = email;
+  const { attachments, attachmentText, ...rest } = email;
   return {
     ...rest,
     attachments: (attachments || []).map(publicAttachment),
+    attachmentAnalysis: attachmentAnalysisSummary(attachments || []),
     whatsapp: email.whatsapp || null,
   };
 }
@@ -531,7 +546,57 @@ function notifyEmailById(emailId, { trigger = 'manual', force = false } = {}) {
   });
 }
 
-function persistRawAttachments(emailId, rawAttachments = []) {
+function buildAttachmentText(attachments = []) {
+  return (Array.isArray(attachments) ? attachments : [])
+    .map((att) => {
+      const text = String(att?.extractedText || '').trim();
+      if (text.length < 15) return '';
+      return `— مرفق: ${att.filename || 'مرفق'} —\n${text}`;
+    })
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 30000);
+}
+
+/**
+ * Extract text from an attachment buffer, store it on the attachment record,
+ * and produce a local summary. OCR is used for scanned PDFs and images.
+ */
+async function analyzeAttachmentRecord(att, buffer, meta = {}) {
+  if (!att || !buffer || !buffer.length) return att;
+  if (att.analyzedAt && att.extractionMethod) return att;
+  let extraction;
+  try {
+    extraction = await extractAttachmentText({ filename: att.filename, contentType: att.contentType, buffer });
+  } catch (err) {
+    extraction = { text: '', method: 'none', warning: `تعذر استخراج نص المرفق: ${err?.message || 'خطأ غير معروف'}` };
+  }
+  const text = String(extraction?.text || '').slice(0, MAX_EXTRACT_CHARS);
+  att.extractedText = text;
+  att.extractedChars = text.length;
+  att.extractionMethod = extraction?.method || 'none';
+  att.extractionWarning = extraction?.warning || null;
+  att.analyzedAt = nowIso();
+  // Keep an existing AI summary if there is one; local extraction only fills it in.
+  if (text.length >= 25 && !(att.summary && att.summarySource === 'ai')) {
+    try {
+      att.summary = summarizeAttachmentLocally({
+        filename: att.filename,
+        contentType: att.contentType,
+        text,
+        email: meta,
+      });
+      att.summarySource = 'local';
+      att.summaryProvider = null;
+      att.summarizedAt = nowIso();
+    } catch (err) {
+      console.warn('[sync] تعذر تلخيص المرفق محليًا:', att.filename, err?.message);
+    }
+  }
+  return att;
+}
+
+async function persistRawAttachments(emailId, rawAttachments = [], meta = {}) {
   const out = [];
   for (const raw of rawAttachments) {
     const id = newAttachmentId();
@@ -552,7 +617,7 @@ function persistRawAttachments(emailId, rawAttachments = []) {
         console.warn('[sync] تعذر تخزين المرفق:', filename, err?.message);
       }
     }
-    out.push({
+    const att = {
       id,
       filename,
       size,
@@ -563,7 +628,20 @@ function persistRawAttachments(emailId, rawAttachments = []) {
       summarySource: null,
       summaryProvider: null,
       summarizedAt: null,
-    });
+      extractedText: '',
+      extractedChars: 0,
+      extractionMethod: null,
+      extractionWarning: null,
+      analyzedAt: null,
+    };
+    if (raw.content && raw.content.length && size <= MAX_ATTACHMENT_BYTES) {
+      try {
+        await analyzeAttachmentRecord(att, raw.content, meta);
+      } catch (err) {
+        console.warn('[sync] تعذر تحليل المرفق:', filename, err?.message);
+      }
+    }
+    out.push(att);
   }
   return out;
 }
@@ -635,8 +713,9 @@ async function ingestGmailRecords(mailbox, records, lastUid) {
       company: deriveCompany(rec.from),
       attachments: [],
     };
-    const localAnalysis = analyzeLocally(localDraft);
-    const attachments = persistRawAttachments(id, rec.rawAttachments || []);
+    const attachments = await persistRawAttachments(id, rec.rawAttachments || [], localDraft);
+    const attachmentText = buildAttachmentText(attachments);
+    const localAnalysis = analyzeLocally({ ...localDraft, attachments, attachmentText });
 
     const email = {
       id,
@@ -670,7 +749,7 @@ async function ingestGmailRecords(mailbox, records, lastUid) {
     const activeProvider = latestConfig.ai.activeProvider || 'local';
     if (activeProvider !== 'local' && latestConfig.preferences.autoAnalyze !== false) {
       try {
-        const aiAnalysis = await analyzeWithAI(email, latestConfig, activeProvider);
+        const aiAnalysis = await analyzeWithAI({ ...email, attachmentText }, latestConfig, activeProvider);
         Object.assign(email, aiAnalysis);
       } catch (err) {
         console.warn('[sync] فشل التحليل بالذكاء الاصطناعي، تم الاحتفاظ بالتحليل المحلي:', err?.message);
@@ -687,6 +766,68 @@ async function ingestGmailRecords(mailbox, records, lastUid) {
   }
 
   return added;
+}
+
+async function ensureEmailAttachmentsAnalyzed(email) {
+  let touched = false;
+  for (const att of email?.attachments || []) {
+    if (!att || att.analyzedAt || !att.storedName) continue;
+    const buffer = readAttachmentBuffer(att.storedName);
+    if (!buffer) continue;
+    try {
+      await analyzeAttachmentRecord(att, buffer, email);
+      touched = true;
+    } catch (err) {
+      console.warn('[attachments] تعذر تحليل المرفق:', att.filename, err?.message);
+    }
+  }
+  return touched;
+}
+
+/** Analyse attachments already stored on disk for older messages, in small batches. */
+let attachmentBackfillRunning = false;
+async function backfillAttachmentAnalysis() {
+  if (attachmentBackfillRunning) return 0;
+  attachmentBackfillRunning = true;
+  try {
+    const db = loadDb();
+    let budget = 24;
+    let changed = 0;
+    for (const email of [...(db.emails || [])]) {
+      if (budget <= 0) break;
+      const pending = (email.attachments || []).filter((a) => a && !a.analyzedAt && a.storedName && attachmentExists(a.storedName));
+      if (!pending.length) continue;
+      for (const att of pending) {
+        if (budget <= 0) break;
+        const buffer = readAttachmentBuffer(att.storedName);
+        if (!buffer) continue;
+        budget -= 1;
+        try {
+          await analyzeAttachmentRecord(att, buffer, email);
+        } catch (err) {
+          console.warn('[attachments] تعذر تحليل المرفق:', att.filename, err?.message);
+        }
+      }
+      const attachmentText = buildAttachmentText(email.attachments);
+      const local = analyzeLocally({ ...email, attachmentText });
+      if (email.analysisSource === 'ai' && email.summary) {
+        // Keep the existing AI analysis; only add attachment instructions if they were missing.
+        if (!Array.isArray(email.instructions) || !email.instructions.length) {
+          email.instructions = local.instructions || [];
+          email.instructionsSource = local.instructionsSource || null;
+        }
+      } else {
+        Object.assign(email, local);
+      }
+      email.updatedAt = nowIso();
+      saveDb();
+      changed += 1;
+    }
+    if (changed) console.log(`[attachments] تم تحليل مرفقات ${changed} رسالة محليًا.`);
+    return changed;
+  } finally {
+    attachmentBackfillRunning = false;
+  }
 }
 
 async function runMailboxSync(mailboxId, { reason = 'manual' } = {}) {
@@ -1207,20 +1348,23 @@ app.post('/api/emails/:id/analyze', requireAuth, async (req, res) => {
 
   const config = loadConfig();
   const providerId = config.ai.activeProvider || 'local';
+  await ensureEmailAttachmentsAnalyzed(email);
+  const attachmentText = buildAttachmentText(email.attachments);
+  const analysisInput = { ...email, attachmentText };
   let analysis;
   let warning = null;
   let source = 'local';
 
   if (providerId !== 'local') {
     try {
-      analysis = await analyzeWithAI(email, config, providerId);
+      analysis = await analyzeWithAI(analysisInput, config, providerId);
       source = 'ai';
     } catch (err) {
       warning = `تعذر التحليل بواسطة ${PROVIDER_DEFAULTS[providerId]?.name || providerId}: ${err.message} — تم استعمال التحليل المحلي.`;
-      analysis = analyzeLocally(email);
+      analysis = analyzeLocally(analysisInput);
     }
   } else {
-    analysis = analyzeLocally(email);
+    analysis = analyzeLocally(analysisInput);
   }
 
   Object.assign(email, analysis);
@@ -1244,6 +1388,7 @@ app.post('/api/emails/:id/draft', requireAuth, async (req, res) => {
   const body = req.body || {};
   const defaultTone = config.preferences?.defaultTone || 'formal';
   const tone = TONE_IDS.includes(body.tone) ? body.tone : defaultTone;
+  const language = body.language === 'ar' ? 'ar' : 'fr';
   const instructions = typeof body.instructions === 'string' ? body.instructions.slice(0, 1600) : '';
   const template = body.templateId ? db.templates.find((t) => t.id === body.templateId) : null;
 
@@ -1251,8 +1396,8 @@ app.post('/api/emails/:id/draft', requireAuth, async (req, res) => {
   let warning = null;
 
   if (providerId === 'local') {
-    const local = buildLocalDraft(email, config, { tone, templateBody: template?.body || '' });
-    return res.json({ ...local, warning: 'المحرك النشط هو التحليل المحلي؛ فعّل مزود ذكاء اصطناعي للحصول على صياغة أكثر تخصيصًا.' });
+    const local = buildLocalDraft(email, config, { tone, templateBody: template?.body || '', language });
+    return res.json({ ...local, language, warning: 'المحرك النشط هو التحليل المحلي؛ فعّل مزود ذكاء اصطناعي للحصول على صياغة أكثر تخصيصًا.' });
   }
 
   try {
@@ -1262,12 +1407,13 @@ app.post('/api/emails/:id/draft', requireAuth, async (req, res) => {
       templateBody: template?.body || '',
       templateName: template?.name || '',
       providerId,
+      language,
     });
-    return res.json({ ...draft, warning: null });
+    return res.json({ ...draft, language, warning: null });
   } catch (err) {
     warning = `تعذرت الصياغة بواسطة ${PROVIDER_DEFAULTS[providerId]?.name || providerId}: ${err.message} — تم استعمال الصياغة المحلية.`;
-    const local = buildLocalDraft(email, config, { tone, templateBody: template?.body || '' });
-    return res.json({ ...local, warning });
+    const local = buildLocalDraft(email, config, { tone, templateBody: template?.body || '', language });
+    return res.json({ ...local, language, warning });
   }
 });
 
@@ -1425,11 +1571,19 @@ app.post('/api/emails/:emailId/attachments/:attachmentId/summary', requireAuth, 
   const { db, email, att } = findEmailAndAttachment(req.params.emailId, req.params.attachmentId);
   if (!email || !att) return res.status(404).json({ error: 'المرفق غير موجود.' });
   const body = req.body || {};
-  const text = typeof body.text === 'string' ? body.text.slice(0, 20000) : '';
+  let text = typeof body.text === 'string' ? body.text.slice(0, 20000) : '';
   const force = Boolean(body.force);
 
   if (att.summary && !force) {
     return res.json({ attachment: publicAttachment(att), cached: true, warning: null });
+  }
+
+  // The browser cannot OCR scanned PDFs/images: fall back to the text that the
+  // server already extracted (PDF text layer or Windows OCR) for this attachment.
+  if (text.replace(/\s+/g, ' ').trim().length < 20) {
+    await ensureEmailAttachmentsAnalyzed({ attachments: [att] });
+    const stored = String(att.extractedText || '').slice(0, 20000);
+    if (stored.trim().length >= 20) text = stored;
   }
 
   const config = loadConfig();
@@ -1465,6 +1619,14 @@ app.post('/api/emails/:emailId/attachments/:attachmentId/summary', requireAuth, 
   att.summarySource = result.summarySource;
   att.summaryProvider = result.summaryProvider;
   att.summarizedAt = nowIso();
+  if (usableText.length >= 15) {
+    const extracted = String(text).slice(0, MAX_EXTRACT_CHARS);
+    att.extractedText = extracted;
+    att.extractedChars = extracted.length;
+    att.extractionMethod = att.extractionMethod || 'extracted';
+    att.extractionWarning = null;
+    if (!att.analyzedAt) att.analyzedAt = nowIso();
+  }
   saveDb();
   return res.json({ attachment: publicAttachment(att), cached: false, warning });
 });
@@ -2056,6 +2218,8 @@ const server = app.listen(PORT, HOST, () => {
   console.log(`  ➜  كلمة مرور الدخول مضبوطة (APP_PASSWORD أو server/data/password.txt).\n`);
   // Restore an already-linked WhatsApp Web session (free automatic channel).
   initWhatsAppLinked();
+  // Analyse attachments of previously stored messages (PDF text / OCR) in the background.
+  setTimeout(() => { void backfillAttachmentAnalysis(); }, 3500);
   // Kick off the auto-sync scheduler shortly after startup.
   setTimeout(() => { schedulerTick(); }, 6000);
 });
