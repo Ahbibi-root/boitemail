@@ -387,35 +387,52 @@ export function MailboxesSection({ settings, setSettings, toast }: MailboxesProp
           </div>
 
           <div className="notice">
-            <strong>إعداد Google Cloud مرة واحدة:</strong>
+            <strong>إعداد Google Cloud مرة واحدة (خطوات مفصلة):</strong>
             <ol style={{ margin: '8px 0 0', paddingInlineStart: 18, lineHeight: 1.9 }}>
               <li>
                 افتح{' '}
                 <a href={GOOGLE_CLOUD_CREDENTIALS_URL} target="_blank" rel="noreferrer" className="inline-link">
                   Google Cloud Console → APIs &amp; Services → Credentials <ExternalLink size={11} />
                 </a>{' '}
-                وأنشئ مشروعًا إن لم يكن موجودًا.
+                وسجّل الدخول بنفس حساب Google الذي تريد ربطه (أو حساب مدير).
+              </li>
+              <li>
+                من أعلى الصفحة أنشئ مشروعًا جديدًا (Create project) أو اختر مشروعًا موجودًا.
               </li>
               <li>
                 من{' '}
                 <a href={GOOGLE_CLOUD_CONSENT_URL} target="_blank" rel="noreferrer" className="inline-link">
                   OAuth consent screen <ExternalLink size={11} />
                 </a>
-                : اختر External، وأضف بريد Gmail الذي ستستخدمه في Test users (أو انشر التطبيق لاحقًا)، وتأكد من السماح
-                بالنطاق <code dir="ltr">https://mail.google.com/</code>.
+                : اختر <strong>External</strong> ثم أكمل بيانات التطبيق (الاسم والبريد يكفيان للاستخدام الشخصي).
               </li>
               <li>
-                من Credentials اضغط Create Credentials → OAuth client ID، واختر <strong>Desktop app</strong> (أو Web
-                application مع لصق Redirect URI أعلاه).
+                في قسم <strong>Test users</strong> (إذا بقي التطبيق في وضع Testing) أضف عنوان Gmail الذي ستربطه داخل
+                Boite Mail. إن لم تُضفه فقد يرفض Google تسجيل الدخول.
               </li>
               <li>
-                انسخ <strong>Client ID</strong> و<strong>Client Secret</strong> إلى الحقلين أعلاه ثم احفظ.
+                ارجع إلى <strong>Credentials</strong> ثم اضغط <strong>Create Credentials → OAuth client ID</strong>.
+              </li>
+              <li>
+                اختر نوع التطبيق <strong>Desktop app</strong> (الخيار الأسهل). إذا اخترت <strong>Web application</strong>{' '}
+                فأضف هذا العنوان في <strong>Authorized redirect URIs</strong>:
+                <div style={{ marginTop: 6 }}>
+                  <code dir="ltr">{googleOAuth.redirectUri}</code>
+                </div>
+              </li>
+              <li>
+                بعد الإنشاء انسخ <strong>Client ID</strong> و<strong>Client Secret</strong> والصقهما في الحقلين أعلاه ثم
+                اضغط <strong>حفظ إعدادات Google OAuth</strong>.
+              </li>
+              <li>
+                أسفل الصفحة اضغط <strong>إضافة علبة Gmail</strong>، اختر <strong>تسجيل الدخول عبر Google (OAuth)</strong>،
+                أدخل بريد Gmail، ثم اضغط الزر وأكمل الموافقة في المتصفح.
               </li>
             </ol>
             <p style={{ margin: '8px 0 0', lineHeight: 1.8 }}>
-              <strong>تنبيه:</strong> إذا بقيت شاشة الموافقة في وضع <strong>Testing</strong> فقد تنتهي صلاحية الربط بعد
+              <strong>ملاحظات مهمة:</strong> إذا بقيت شاشة الموافقة في وضع <strong>Testing</strong> فقد تنتهي صلاحية الربط بعد
               7 أيام؛ اضغط <strong>Publish app</strong> لتفادي ذلك. لا تُدخل كلمة مرور Gmail داخل Boite Mail عند الربط
-              عبر Google.
+              عبر Google. يتم حفظ بيانات الربط محليًا فقط على هذا الجهاز.
             </p>
           </div>
 
@@ -439,6 +456,11 @@ export function MailboxesSection({ settings, setSettings, toast }: MailboxesProp
             <span className="eyebrow">المزامنة مع Gmail</span>
             <h2>علب البريد المتصلة</h2>
             <p>تُقرأ الرسائل غير المقروءة والجديدة من INBOX فقط، ويُرسل الرد من نفس العلبة بعد تأكيدك النهائي.</p>
+            <p className="field-hint" style={{ marginTop: 8 }}>
+              <strong>مهم:</strong> عمليات التطبيق لا تؤثر على بريد Gmail الأصلي — المزامنة قراءة فقط، وتعليم مقروء/غير مقروء
+              أو الحذف داخل التطبيق يتم محليًا فقط ولا يغيّر رسائل Gmail الأصلية. (الإرسال فقط هو ما يرسل رسالة جديدة عبر Gmail
+              عندما تضغط إرسال.)
+            </p>
           </div>
           <button type="button" className="btn btn-primary" onClick={() => setShowAdd((v) => !v)}>
             {showAdd ? <X size={16} /> : <MailPlus size={16} />}

@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { Check, Copy, FilePlus2, FileText, Loader2, Save, Search, Trash2, Variable } from 'lucide-react';
+import { Check, Copy, FilePlus2, FileText, Loader2, Save, Scissors, Search, TextSelect, Trash2, Variable } from 'lucide-react';
 import { api } from '../api';
 import { useApp } from '../AppContext';
 import type { CategoryId, Template } from '../types';
@@ -123,6 +123,59 @@ export function TemplatesPage() {
     } catch {
       toast('تعذر النسخ إلى الحافظة.', 'warning');
     }
+  };
+
+  const selectBodyAll = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    el.focus();
+    el.select();
+  };
+
+  const copyBody = async () => {
+    const el = bodyRef.current;
+    const value = form.body;
+    const selected =
+      el && el.selectionStart !== el.selectionEnd ? value.slice(el.selectionStart ?? 0, el.selectionEnd ?? value.length) : value;
+    if (!selected) {
+      toast('لا يوجد نص لنسخه.', 'warning');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(selected);
+      toast(el && el.selectionStart !== el.selectionEnd ? 'تم نسخ النص المحدد.' : 'تم نسخ نص القالب بالكامل.', 'success');
+    } catch {
+      toast('تعذر النسخ إلى الحافظة.', 'warning');
+    }
+  };
+
+  const cutBody = async () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? 0;
+    if (start === end) {
+      toast('حدّد جزءًا من النص أولًا لتنفيذ القص.', 'warning');
+      return;
+    }
+    const selected = form.body.slice(start, end);
+    try {
+      await navigator.clipboard.writeText(selected);
+    } catch {
+      toast('تعذر القص لأن الوصول إلى الحافظة غير متاح.', 'warning');
+      return;
+    }
+    const next = form.body.slice(0, start) + form.body.slice(end);
+    setForm((f) => ({ ...f, body: next }));
+    requestAnimationFrame(() => {
+      el.focus();
+      try {
+        el.setSelectionRange(start, start);
+      } catch {
+        // ignore
+      }
+    });
+    toast('تم قص النص المحدد.', 'success');
   };
 
   const countByCat = (c: CategoryId) => templates.filter((t) => t.category === c).length;
@@ -263,7 +316,20 @@ export function TemplatesPage() {
           </div>
 
           <div className="field">
-            <label htmlFor="tpl-body">نص القالب</label>
+            <div className="tpl-body-head">
+              <label htmlFor="tpl-body">نص القالب</label>
+              <div className="tpl-body-tools">
+                <button type="button" className="btn btn-ghost btn-sm" onClick={selectBodyAll} title="تحديد كل نص القالب">
+                  <TextSelect size={14} /> تحديد الكل
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copyBody()} title="نسخ النص المحدد أو النص كاملًا">
+                  <Copy size={14} /> نسخ
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void cutBody()} title="قص النص المحدد">
+                  <Scissors size={14} /> قص
+                </button>
+              </div>
+            </div>
             <textarea
               id="tpl-body"
               ref={bodyRef}
@@ -272,6 +338,7 @@ export function TemplatesPage() {
               onChange={(e) => setForm((f) => ({ ...f, body: e.target.value }))}
               placeholder={'السيد(ة) {{sender_name}} المحترم(ة)،\nتحية طيبة وبعد،\n\nإشارة إلى رسالتكم بخصوص الملف رقم {{claim_number}}…\n\nوتفضلوا بقبول فائق الاحترام،\n{{signature}}'}
             />
+            <p className="field-hint">تحديد الكل/نسخ/قص تعمل داخل نص القالب. يمكنك أيضًا استخدام اختصارات لوحة المفاتيح المعتادة.</p>
           </div>
 
           <div className="vars-box">

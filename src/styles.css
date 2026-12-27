@@ -3050,6 +3050,23 @@ img {
   justify-content: space-between;
   gap: 8px;
 }
+
+.tpl-body-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tpl-body-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tpl-body-tools .btn {
+  white-space: nowrap;
+}
 .tpl-editor-head h2 { font-size: 16.5px; font-weight: 700; color: var(--navy-900); }
 .vars-box {
   border: 1px dashed rgba(200, 163, 93, 0.55);
