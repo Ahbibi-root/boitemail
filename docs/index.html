@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Boite Mail — لوحة قيادة البريد الإلكتروني القانوني</title>
+<style>
+  :root { --bg:#f5f2ec; --card:#fffdf9; --ink:#1f2c36; --muted:#5d6b76; --accent:#0f766e; --line:#e3ddd2; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:"Segoe UI", Tahoma, Arial, sans-serif; line-height:1.85; }
+  header { background:linear-gradient(135deg,#0f3d3a,#0f766e); color:#fff; padding:46px 20px; }
+  .wrap { max-width:900px; margin:0 auto; }
+  header .wrap { text-align:center; }
+  header h1 { margin:0 0 8px; font-size:2.2rem; }
+  header p { margin:0; opacity:.92; font-size:1.05rem; }
+  main { padding:28px 20px 40px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:22px 24px; margin-bottom:18px; box-shadow:0 2px 8px rgba(0,0,0,.03); }
+  h2 { margin:0 0 10px; color:var(--accent); font-size:1.25rem; }
+  p { margin:0 0 10px; }
+  ul { margin:6px 0 4px; padding-right:22px; }
+  li { margin-bottom:6px; }
+  .btns { display:flex; flex-wrap:wrap; gap:10px; margin-top:12px; }
+  a.btn { display:inline-block; padding:10px 18px; border-radius:10px; text-decoration:none; font-weight:600; background:var(--accent); color:#fff; }
+  a.btn.alt { background:#fff; color:var(--accent); border:1px solid var(--accent); }
+  a { color:var(--accent); }
+  footer { text-align:center; color:var(--muted); font-size:.9rem; padding:18px 20px 34px; }
+  .note { background:#eef7f5; border:1px solid #cfe5e0; border-radius:10px; padding:12px 14px; color:#234; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>Boite Mail</h1>
+    <p>لوحة قيادة البريد الإلكتروني القانوني — قراءة، تحليل، واقتراح مسودات على Windows</p>
+  </div>
+</header>
+<main class="wrap">
+  <section class="card">
+    <h2>عن التطبيق</h2>
+    <p>Boite Mail تطبيق سطح مكتب لنظام Windows يساعد المحامين والمكاتب القانونية على متابعة بريد Gmail، تحليل الرسائل، اقتراح ردود ومسودات، وتنظيم القوالب والتنبيهات. التطبيق يعمل بوضع <strong>القراءة والتحليل واقتراح المسودات فقط</strong>، ولا يرسل بريدًا من حساب Gmail ولا يحذف أو يعدّل رسائل Gmail الأصلية.</p>
+    <div class="btns">
+      <a class="btn" href="https://github.com/Ahbibi-root/boitemail/releases">تحميل التطبيق (GitHub Releases)</a>
+      <a class="btn alt" href="privacy.html">سياسة الخصوصية</a>
+      <a class="btn alt" href="terms.html">شروط الاستخدام</a>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>أبرز المزايا</h2>
+    <ul>
+      <li>مزامنة قراءة رسائل Gmail عبر IMAP باستخدام Google OAuth 2.0 أو كلمة مرور التطبيق.</li>
+      <li>تحليل الرسائل واقتراح مسودات ردود باللغة العربية مع إمكانية حفظها في الأرشيف المحلي.</li>
+      <li>إدارة القوالب والنماذج القانونية وأدوات تحرير نصوص مريحة.</li>
+      <li>تنبيهات واتساب اختيارية عند وصول رسائل مهمة.</li>
+      <li>بيانات التطبيق محفوظة محليًا على جهاز المستخدم.</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>الخصوصية والأمان</h2>
+    <p>لا يجمع المطوّر بيانات البريد الإلكتروني ولا يخزّنها على خوادمه. رموز الدخول وبيانات الحساب والرسائل والمسودات تبقى على جهاز المستخدم ضمن مجلد بيانات التطبيق. قد يتصل التطبيق بخدمات خارجية يختارها المستخدم بنفسه (مثل مزوّدي الذكاء الاصطناعي أو واتساب) وفقًا لسياسات تلك الخدمات.</p>
+    <p>لمعرفة التفاصيل الكاملة اقرأ <a href="privacy.html">سياسة الخصوصية</a> و<a href="terms.html">شروط الاستخدام</a>.</p>
+  </section>
+
+  <section class="card">
+    <h2>التواصل والدعم</h2>
+    <p>المشروع منشور على GitHub. للإبلاغ عن مشكلة أو طلب ميزة يمكنك فتح تذكرة في المستودع:</p>
+    <ul>
+      <li><a href="https://github.com/Ahbibi-root/boitemail">مستودع المشروع على GitHub</a></li>
+      <li><a href="https://github.com/Ahbibi-root/boitemail/issues">الإبلاغ عن مشكلة / التواصل</a></li>
+      <li><a href="https://github.com/Ahbibi-root/boitemail/releases">صفحة التحميل والإصدارات</a></li>
+    </ul>
+    <p class="note">ملاحظة: مثبّت التطبيق غير موقّع رقميًا حاليًا، وقد يظهر تحذير Windows SmartScreen عند التشغيل. يمكن المتابعة عبر More info ثم Run anyway.</p>
+  </section>
+</main>
+<footer>© 2026 Boite Mail — جميع الحقوق محفوظة.</footer>
+</body>
+</html>
