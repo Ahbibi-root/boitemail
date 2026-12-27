@@ -8,7 +8,6 @@ import type {
   MailboxSettings,
   NotificationItem,
   NotifyResult,
-  SendResult,
   Settings,
   SweepSummary,
   SyncStatus,
@@ -128,11 +127,6 @@ export const api = {
 
   draftEmail: (id: string, payload: { tone: ToneId; instructions?: string; templateId?: string | null; language?: 'ar' | 'fr' }) =>
     request<DraftResult>(`/api/emails/${encodeURIComponent(id)}/draft`, jsonBody(payload)),
-
-  sendEmail: (
-    id: string,
-    payload: { to: string; subject: string; body: string; mailboxId?: string; confirmed: true; attachments?: { name: string; contentType: string; contentBase64: string }[] },
-  ) => request<SendResult>(`/api/emails/${encodeURIComponent(id)}/send`, jsonBody(payload)),
 
   notifyEmail: (id: string, force = true) =>
     request<NotifyResult>(`/api/emails/${encodeURIComponent(id)}/notify`, jsonBody({ force })),

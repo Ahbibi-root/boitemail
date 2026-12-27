@@ -314,15 +314,6 @@ export interface DraftResult {
   warning?: string | null;
 }
 
-export interface SendResult {
-  ok: boolean;
-  delivery: string;
-  simulated: boolean;
-  message: string;
-  email: Email;
-  archiveItem: ArchiveItem;
-}
-
 export interface NotifyResult {
   ok: boolean;
   status: string;

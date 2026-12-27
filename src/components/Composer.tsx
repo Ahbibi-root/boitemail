@@ -11,12 +11,12 @@ import {
   Paperclip,
   PenLine,
   RefreshCw,
-  Send,
+  Info,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
-import type { Email, SendResult, ToneId } from '../types';
+import type { Email, ToneId } from '../types';
 import { api } from '../api';
 import { useApp } from '../AppContext';
 import { CATEGORY_LABELS, CATEGORY_ORDER, TONE_LABELS, TONE_ORDER } from '../constants';
@@ -48,11 +48,7 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
   const [drafting, setDrafting] = useState(false);
   const [draftSource, setDraftSource] = useState<string>('');
   const [draftWarning, setDraftWarning] = useState<string>('');
-  const [confirmed, setConfirmed] = useState(false);
-  const [sending, setSending] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
-  const [sendError, setSendError] = useState('');
-  const [sendResult, setSendResult] = useState<SendResult | null>(null);
   const [attachments, setAttachments] = useState<{ name: string; contentType: string; contentBase64: string; size: number }[]>([]);
   const autoRef = useRef(false);
 
@@ -88,7 +84,6 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
         setBody(res.body || '');
         setDraftSource(res.source || 'local');
         setDraftWarning(res.warning || '');
-        setConfirmed(false);
         if (!opts.quiet) toast('تم توليد مسودة الرد. راجعها وعدّلها قبل التأكيد النهائي.', 'success');
       } catch (err) {
         if (!opts.quiet) toast(err instanceof Error ? err.message : 'تعذرت صياغة الرد.', 'error');
@@ -117,7 +112,7 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !sending) onClose();
+      if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     const prev = document.body.style.overflow;
@@ -126,7 +121,7 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
       window.removeEventListener('keydown', onKey);
       document.body.style.overflow = prev;
     };
-  }, [onClose, sending]);
+  }, [onClose]);
 
   const saveDraftToArchive = async () => {
     if (!subject.trim() || body.trim().length < 10) {
@@ -170,61 +165,13 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
       next.push({ name: file.name, contentType: file.type || 'application/octet-stream', contentBase64, size: file.size });
     }
     setAttachments((prev) => [...prev, ...next].slice(0, 10));
-    setConfirmed(false);
   };
 
   const removeAttachment = (idx: number) => {
     setAttachments((prev) => prev.filter((_, i) => i !== idx));
-    setConfirmed(false);
   };
 
   const formatBytes = (n: number) => n < 1024 ? n + ' B' : n < 1024*1024 ? (n/1024).toFixed(1)+' KB' : (n/(1024*1024)).toFixed(1)+' MB';
-
-  const send = async () => {
-    setSendError('');
-    if (!validTo) {
-      setSendError('عنوان المستلم غير صالح. صحّحه ثم أعد المحاولة.');
-      return;
-    }
-    if (!subject.trim()) {
-      setSendError('موضوع الرسالة مطلوب.');
-      return;
-    }
-    if (body.trim().length < 10) {
-      setSendError('نص الرد قصير جدًا.');
-      return;
-    }
-    if (!isDemoEmail && !mailboxId) {
-      setSendError('اختر علبة Gmail التي سيُرسل منها الرد.');
-      return;
-    }
-    if (!confirmed) {
-      setSendError('يجب تأكيد الإرسال يدويًا بعد المراجعة النهائية.');
-      return;
-    }
-    setSending(true);
-    try {
-      const res = await api.sendEmail(email.id, {
-        to: to.trim(),
-        subject: subject.trim(),
-        body,
-        mailboxId: isDemoEmail ? undefined : mailboxId,
-        confirmed: true,
-        attachments: attachments.map(({ name, contentType, contentBase64 }) => ({ name, contentType, contentBase64 })),
-      });
-      setSendResult(res);
-      setEmails((prev) => prev.map((e) => (e.id === res.email.id ? res.email : e)));
-      setArchive((prev) => [res.archiveItem, ...prev.filter((a) => a.id !== res.archiveItem.id)]);
-      toast(res.message, 'success');
-      void refresh({ silent: true });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'تعذر إرسال الرد.';
-      setSendError(message);
-      toast(message, 'error');
-    } finally {
-      setSending(false);
-    }
-  };
 
   const copyBody = async () => {
     try {
@@ -240,7 +187,7 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
       className="modal-overlay"
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !sending) onClose();
+        if (e.target === e.currentTarget) onClose();
       }}
     >
       <div className="composer-modal" role="dialog" aria-modal="true" aria-label="صياغة الرد">
@@ -256,36 +203,13 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
               </p>
             </div>
           </div>
-          <button type="button" className="icon-btn close" onClick={onClose} disabled={sending} aria-label="إغلاق">
+          <button type="button" className="icon-btn close" onClick={onClose}  aria-label="إغلاق">
             <X size={20} />
           </button>
         </header>
 
-        {sendResult ? (
-          <div className="composer-success">
-            <CheckCircle2 size={46} className="success-mark" />
-            <h3>{sendResult.delivery === 'smtp' ? 'أُرسل الرد بنجاح عبر Gmail' : 'حُفظ الرد في الأرشيف (وضع تجريبي)'}</h3>
-            <p>{sendResult.message}</p>
-            <div className="composer-success-meta">
-              <span>
-                <strong>إلى:</strong> {sendResult.archiveItem.to}
-              </span>
-              <span>
-                <strong>الموضوع:</strong> {sendResult.archiveItem.subject}
-              </span>
-              <span>
-                <strong>الوقت:</strong> {formatTime(sendResult.archiveItem.createdAt)}
-              </span>
-            </div>
-            <div className="composer-success-actions">
-              <button type="button" className="btn btn-ghost" onClick={() => void copyBody()}>
-                <Copy size={16} /> نسخ الرد
-              </button>
-              <button type="button" className="btn btn-primary" onClick={onClose}>
-                إغلاق
-              </button>
-            </div>
-          </div>
+        {false ? (
+          <div />
         ) : (
           <>
             <div className="composer-body">
@@ -297,7 +221,7 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
                       type="button"
                       className={cn('lang-btn', language === 'fr' && 'active')}
                       onClick={() => changeLanguage('fr')}
-                      disabled={drafting || sending}
+                      disabled={drafting}
                       aria-pressed={language === 'fr'}
                       title="اقتراح الرد بالفرنسية"
                     >
@@ -307,7 +231,7 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
                       type="button"
                       className={cn('lang-btn', language === 'ar' && 'active')}
                       onClick={() => changeLanguage('ar')}
-                      disabled={drafting || sending}
+                      disabled={drafting}
                       aria-pressed={language === 'ar'}
                       title="اقتراح الرد بالعربية"
                     >
@@ -385,7 +309,7 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
                   />
                 </div>
 
-                <button type="button" className="btn btn-soft btn-block" onClick={() => void generate()} disabled={drafting || sending}>
+                <button type="button" className="btn btn-soft btn-block" onClick={() => void generate()} disabled={drafting}>
                   {drafting ? <Loader2 className="spin" size={17} /> : <RefreshCw size={16} />}
                   {drafting ? 'جارٍ الصياغة…' : 'إعادة الصياغة'}
                 </button>
@@ -436,7 +360,7 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
               <section className="composer-editor">
                 <div className="field">
                   <label htmlFor="cmp-subject">موضوع الرد</label>
-                  <input id="cmp-subject" value={subject} onChange={(e) => { setSubject(e.target.value); setConfirmed(false); }} />
+                  <input id="cmp-subject" value={subject} onChange={(e) => setSubject(e.target.value)} />
                 </div>
                 <div className="field composer-body-field">
                   <div className="composer-body-head">
@@ -457,7 +381,6 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
                       value={body}
                       onChange={(e) => {
                         setBody(e.target.value);
-                        setConfirmed(false);
                       }}
                       rows={14}
                       placeholder="سيظهر نص الرد المقترح هنا، ويمكنك تعديله بحرية قبل الإرسال."
@@ -492,41 +415,23 @@ export function Composer({ email, onClose, initialTemplateId = null }: Props) {
             </div>
 
             <footer className="composer-foot">
-              <div className="composer-confirm">
-                <label className={cn('confirm-check', confirmed && 'checked')}>
-                  <input
-                    type="checkbox"
-                    checked={confirmed}
-                    onChange={(e) => setConfirmed(e.target.checked)}
-                    disabled={sending || drafting || !body.trim()}
-                  />
-                  <span>
-                    راجعتُ المستلم والموضوع ونص الرد، وأؤكد <strong>الإرسال النهائي</strong>
-                    {isDemoEmail ? ' (تجريبي إلى الأرشيف)' : ' عبر Gmail'}.
-                  </span>
-                </label>
-                {sendError && (
-                  <p className="form-error" role="alert">
-                    <AlertTriangle size={14} /> {sendError}
-                  </p>
-                )}
+              <div className="notice" style={{ margin: 0, width: '100%' }}>
+                <strong><Info size={14} style={{ verticalAlign: '-2px' }} /> الإرسال عبر Gmail معطّل.</strong>
+                <div style={{ marginTop: 6, lineHeight: 1.8 }}>
+                  هذا التطبيق يجلب البريد ويحلّله ويقترح الجواب فقط، بدون التأثير على علبة Gmail الأصلية. يمكنك توليد المسودة ونسخها أو حفظها في الأرشيف المحلي.
+                </div>
               </div>
               <div className="composer-foot-actions">
-                <button type="button" className="btn btn-ghost" onClick={() => void saveDraftToArchive()} disabled={savingDraft || sending}>
+                <button type="button" className="btn btn-ghost" onClick={() => void saveDraftToArchive()} disabled={savingDraft}>
                   {savingDraft ? <Loader2 className="spin" size={16} /> : <ArchiveIcon size={16} />}
                   حفظ كمسودة
                 </button>
-                <button type="button" className="btn btn-ghost" onClick={onClose} disabled={sending}>
-                  إلغاء
+                <button type="button" className="btn btn-ghost" onClick={onClose}>
+                  إغلاق
                 </button>
-                <button
-                  type="button"
-                  className={cn('btn', isDemoEmail ? 'btn-primary' : 'btn-gold')}
-                  onClick={() => void send()}
-                  disabled={!confirmed || sending || drafting || !body.trim()}
-                >
-                  {sending ? <Loader2 className="spin" size={17} /> : <Send size={17} />}
-                  {sending ? 'جارٍ الإرسال…' : isDemoEmail ? 'تأكيد وحفظ الرد' : 'إرسال الرد عبر Gmail'}
+                <button type="button" className="btn btn-primary" onClick={() => void copyBody()} disabled={drafting || !body.trim()}>
+                  <Copy size={16} />
+                  نسخ الرد
                 </button>
               </div>
             </footer>

@@ -158,6 +158,9 @@ export function InboxPage() {
           <span className="eyebrow">مساحة عمل البريد القانوني</span>
           <h1>البريد الوارد</h1>
           <p className="page-sub">{emails.length} رسالة · {unreadCount} غير مقروءة{importantCount > 0 ? ` · ${importantCount} مستعجلة أو ذات أولوية` : ''}{sortBy === 'priority' ? ' · مرتّبة حسب الأولوية' : ''}</p>
+          <p className="field-hint" style={{ marginTop: 6 }}>
+            هذا التطبيق يجلب البريد من Gmail ويحلّله ويقترح الجواب فقط، بدون التأثير على علبة Gmail الأصلية.
+          </p>
           <p className="last-sync-line">
             <Clock size={13} /> آخر مزامنة: <strong>{lastSyncAt ? formatDateTime(lastSyncAt) : 'لم تتم المزامنة بعد'}</strong>
             {syncing && <span className="last-sync-busy">• جارٍ المزامنة الآن…</span>}
