@@ -26,6 +26,12 @@ import { cn, formatDateTime, formatRelative, truncate } from '../utils';
 
 const GOOGLE_CLOUD_CREDENTIALS_URL = 'https://console.cloud.google.com/apis/credentials';
 const GOOGLE_CLOUD_CONSENT_URL = 'https://console.cloud.google.com/apis/credentials/consent';
+const GOOGLE_CLOUD_BRANDING_URL = 'https://console.cloud.google.com/auth/branding';
+const GOOGLE_SEARCH_CONSOLE_URL = 'https://search.google.com/search-console/welcome';
+const PUBLIC_HOME_URL = 'https://ahbibi-root.github.io/boitemail/';
+const PUBLIC_PRIVACY_URL = 'https://ahbibi-root.github.io/boitemail/privacy.html';
+const PUBLIC_TERMS_URL = 'https://ahbibi-root.github.io/boitemail/terms.html';
+const PUBLIC_AUTH_DOMAIN = 'ahbibi-root.github.io';
 
 interface MailboxesProps {
   settings: Settings;
@@ -60,8 +66,10 @@ export function MailboxesSection({ settings, setSettings, toast }: MailboxesProp
   const [clientIdInput, setClientIdInput] = useState(googleOAuth.clientId || '');
   const [clientSecretInput, setClientSecretInput] = useState('');
   const [savingOAuthConfig, setSavingOAuthConfig] = useState(false);
-  const [copiedRedirect, setCopiedRedirect] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [oauthStarting, setOauthStarting] = useState<string | null>(null);
+  const [showAdvancedOAuth, setShowAdvancedOAuth] = useState(false);
+  const [importingConfig, setImportingConfig] = useState(false);
   const [oauthFlow, setOauthFlow] = useState<{
     state: string;
     purpose: 'add' | 'reconnect';
@@ -168,14 +176,44 @@ export function MailboxesSection({ settings, setSettings, toast }: MailboxesProp
     }
   };
 
-  const copyRedirect = async () => {
+  const importOAuthConfigFile = async (file: File) => {
+    setImportingConfig(true);
     try {
-      await navigator.clipboard.writeText(googleOAuth.redirectUri);
-      setCopiedRedirect(true);
-      toast('نُسخ عنوان إعادة التوجيه (Redirect URI).', 'success');
-      window.setTimeout(() => setCopiedRedirect(false), 2500);
+      const text = await file.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error('ملف الإعدادات غير صالح (JSON).');
+      }
+      const obj = (parsed && typeof parsed === 'object') ? (parsed as Record<string, unknown>) : {};
+      const cfg = (obj.config && typeof obj.config === 'object') ? (obj.config as Record<string, unknown>) : obj;
+      const clientId = String(cfg.clientId || cfg.client_id || '').trim();
+      const clientSecret = String(cfg.clientSecret || cfg.client_secret || '').trim();
+      if (!clientId || !clientSecret) {
+        throw new Error('ملف الإعدادات لا يحتوي على Client ID و Client Secret.');
+      }
+      const res = await api.saveGoogleOAuth({ clientId, clientSecret });
+      setSettings(res.settings);
+      setClientIdInput(clientId);
+      setClientSecretInput('');
+      setShowAdvancedOAuth(false);
+      toast('تم استيراد إعدادات الربط بنجاح. يمكنك الآن ربط علبة Gmail.', 'success');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'تعذر استيراد ملف إعدادات الربط.', 'error');
+    } finally {
+      setImportingConfig(false);
+    }
+  };
+
+  const copyText = async (key: string, value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      toast(`تم النسخ: ${label}`, 'success');
+      window.setTimeout(() => setCopiedKey((v) => (v === key ? null : v)), 2200);
     } catch {
-      toast('تعذر النسخ التلقائي. انسخ العنوان يدويًا من الحقل.', 'warning');
+      toast('تعذر النسخ التلقائي. انسخ القيمة يدويًا.', 'warning');
     }
   };
 
@@ -337,6 +375,38 @@ export function MailboxesSection({ settings, setSettings, toast }: MailboxesProp
           </span>
         </div>
 
+        <div className="oauth-import-card">
+          <div className="oauth-import-main">
+            <div>
+              <strong>للمستخدمين:</strong> إذا أرسل لك المؤسّس ملف إعدادات الربط، استورده هنا ثم اربط علبة Gmail مباشرة.
+            </div>
+            <div className="oauth-import-actions">
+              <label className={cn('btn btn-primary', importingConfig && 'is-loading')}>
+                {importingConfig ? <Loader2 size={16} className="spin" /> : <KeyRound size={16} />}
+                {importingConfig ? 'جارٍ الاستيراد…' : 'استيراد ملف إعدادات الربط'}
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  style={{ display: 'none' }}
+                  disabled={importingConfig}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.currentTarget.value = '';
+                    if (f) void importOAuthConfigFile(f);
+                  }}
+                />
+              </label>
+              <button type="button" className="btn btn-ghost" onClick={() => setShowAdvancedOAuth((v) => !v)}>
+                {showAdvancedOAuth ? 'إخفاء الإعداد اليدوي' : 'إعداد يدوي (للمؤسّس)'}
+              </button>
+            </div>
+          </div>
+          <p className="field-hint" style={{ margin: 0 }}>
+            ملف الإعدادات يخص هذا التطبيق فقط. لا تشاركه إلا مع جهة موثوقة.
+          </p>
+        </div>
+
+        {showAdvancedOAuth && (
         <form className="oauth-config-form" onSubmit={saveGoogleOAuthConfig}>
           <div className="field-row">
             <div className="field">
@@ -375,14 +445,63 @@ export function MailboxesSection({ settings, setSettings, toast }: MailboxesProp
             <label>Redirect URI (لعميل Web application أو إذا طلبه Google)</label>
             <div className="oauth-redirect-row">
               <code dir="ltr">{googleOAuth.redirectUri}</code>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copyRedirect()}>
-                {copiedRedirect ? <Check size={14} /> : <Copy size={14} />}
-                {copiedRedirect ? 'نُسخ' : 'نسخ'}
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => void copyText('redirect', googleOAuth.redirectUri, 'Redirect URI')}
+              >
+                {copiedKey === 'redirect' ? <Check size={14} /> : <Copy size={14} />}
+                {copiedKey === 'redirect' ? 'نُسخ' : 'نسخ'}
               </button>
             </div>
             <p className="field-hint">
               اختر <strong>Desktop app</strong> عند إنشاء OAuth Client ID ليعمل الربط المحلي دون تسجيل هذا العنوان؛
               وإن اخترت <strong>Web application</strong> فأضف العنوان أعلاه في Authorized redirect URIs.
+            </p>
+          </div>
+
+          <div className="field">
+            <label>روابط Google Auth Platform / Branding (انسخها كما هي)</label>
+            <div className="oauth-links-card">
+              <div className="oauth-link-row">
+                <span className="oauth-link-label">Application home page</span>
+                <code dir="ltr">{PUBLIC_HOME_URL}</code>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copyText('home', PUBLIC_HOME_URL, 'رابط الصفحة الرئيسية')}>
+                  {copiedKey === 'home' ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedKey === 'home' ? 'نُسخ' : 'نسخ'}
+                </button>
+              </div>
+              <div className="oauth-link-row">
+                <span className="oauth-link-label">Privacy policy link</span>
+                <code dir="ltr">{PUBLIC_PRIVACY_URL}</code>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copyText('privacy', PUBLIC_PRIVACY_URL, 'رابط سياسة الخصوصية')}>
+                  {copiedKey === 'privacy' ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedKey === 'privacy' ? 'نُسخ' : 'نسخ'}
+                </button>
+              </div>
+              <div className="oauth-link-row">
+                <span className="oauth-link-label">Terms of service link</span>
+                <code dir="ltr">{PUBLIC_TERMS_URL}</code>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copyText('terms', PUBLIC_TERMS_URL, 'رابط شروط الاستخدام')}>
+                  {copiedKey === 'terms' ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedKey === 'terms' ? 'نُسخ' : 'نسخ'}
+                </button>
+              </div>
+              <div className="oauth-link-row">
+                <span className="oauth-link-label">Authorized domain</span>
+                <code dir="ltr">{PUBLIC_AUTH_DOMAIN}</code>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copyText('domain', PUBLIC_AUTH_DOMAIN, 'النطاق المصرّح به')}>
+                  {copiedKey === 'domain' ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedKey === 'domain' ? 'نُسخ' : 'نسخ'}
+                </button>
+              </div>
+            </div>
+            <p className="field-hint">
+              ضع هذه الروابط في{' '}
+              <a href={GOOGLE_CLOUD_BRANDING_URL} target="_blank" rel="noreferrer" className="inline-link">
+                Google Auth Platform → Branding <ExternalLink size={11} />
+              </a>
+              . النطاق يُضاف في خانة <strong>Authorized domains</strong> بدون <code dir="ltr">https://</code>.
             </p>
           </div>
 
@@ -396,43 +515,42 @@ export function MailboxesSection({ settings, setSettings, toast }: MailboxesProp
                 </a>{' '}
                 وسجّل الدخول بنفس حساب Google الذي تريد ربطه (أو حساب مدير).
               </li>
+              <li>من أعلى الصفحة أنشئ مشروعًا جديدًا (Create project) أو اختر مشروعًا موجودًا.</li>
               <li>
-                من أعلى الصفحة أنشئ مشروعًا جديدًا (Create project) أو اختر مشروعًا موجودًا.
+                من{' '}
+                <a href={GOOGLE_CLOUD_BRANDING_URL} target="_blank" rel="noreferrer" className="inline-link">
+                  Google Auth Platform → Branding <ExternalLink size={11} />
+                </a>
+                : أكمل اسم التطبيق وبريد الدعم/المطور، ثم الصق روابط <strong>الصفحة الرئيسية / الخصوصية / الشروط</strong> و<strong>النطاق</strong> من المربع أعلاه.
+                <div style={{ marginTop: 4, color: 'var(--ink-soft)' }}>
+                  إذا ظهر خطأ «الموقع غير مسجّل باسمك»: أثبت الملكية في{' '}
+                  <a href={GOOGLE_SEARCH_CONSOLE_URL} target="_blank" rel="noreferrer" className="inline-link">
+                    Google Search Console <ExternalLink size={11} />
+                  </a>{' '}
+                  (أضف خاصية <strong>URL prefix</strong> للرابط <code dir="ltr">{PUBLIC_HOME_URL}</code> ثم تحقّق بملف HTML أو وسم meta)، وبعد نجاح التحقق ارجع واضغط حفظ.
+                </div>
               </li>
               <li>
                 من{' '}
                 <a href={GOOGLE_CLOUD_CONSENT_URL} target="_blank" rel="noreferrer" className="inline-link">
-                  OAuth consent screen <ExternalLink size={11} />
+                  Audience / OAuth consent screen <ExternalLink size={11} />
                 </a>
-                : اختر <strong>External</strong> ثم أكمل بيانات التطبيق (الاسم والبريد يكفيان للاستخدام الشخصي).
+                : اختر <strong>External</strong>. أثناء الاختبار أضف Gmail في <strong>Test users</strong>.
+                ثم اضغط <strong>Publish app → Confirm</strong> لتصبح الحالة <strong>In production</strong> (هذا يمنع انتهاء الربط بعد 7 أيام).
               </li>
               <li>
-                في قسم <strong>Test users</strong> (إذا بقي التطبيق في وضع Testing) أضف عنوان Gmail الذي ستربطه داخل
-                Boite Mail. إن لم تُضفه فقد يرفض Google تسجيل الدخول.
+                من <strong>Data Access</strong> أضف النطاقات: <code dir="ltr">openid</code>، <code dir="ltr">email</code>، <code dir="ltr">https://mail.google.com/</code>.
               </li>
               <li>
-                ارجع إلى <strong>Credentials</strong> ثم اضغط <strong>Create Credentials → OAuth client ID</strong>.
+                ارجع إلى <strong>Credentials / Clients</strong> ثم اضغط <strong>Create Credentials → OAuth client ID</strong>.
+                اختر <strong>Desktop app</strong> (الأسهل). إذا اخترت <strong>Web application</strong> فأضف Redirect URI:
+                <div style={{ marginTop: 6 }}><code dir="ltr">{googleOAuth.redirectUri}</code></div>
               </li>
-              <li>
-                اختر نوع التطبيق <strong>Desktop app</strong> (الخيار الأسهل). إذا اخترت <strong>Web application</strong>{' '}
-                فأضف هذا العنوان في <strong>Authorized redirect URIs</strong>:
-                <div style={{ marginTop: 6 }}>
-                  <code dir="ltr">{googleOAuth.redirectUri}</code>
-                </div>
-              </li>
-              <li>
-                بعد الإنشاء انسخ <strong>Client ID</strong> و<strong>Client Secret</strong> والصقهما في الحقلين أعلاه ثم
-                اضغط <strong>حفظ إعدادات Google OAuth</strong>.
-              </li>
-              <li>
-                أسفل الصفحة اضغط <strong>إضافة علبة Gmail</strong>، اختر <strong>تسجيل الدخول عبر Google (OAuth)</strong>،
-                أدخل بريد Gmail، ثم اضغط الزر وأكمل الموافقة في المتصفح.
-              </li>
+              <li>انسخ <strong>Client ID</strong> و<strong>Client Secret</strong> والصقهما أعلاه ثم اضغط <strong>حفظ إعدادات Google OAuth</strong>.</li>
+              <li>أسفل الصفحة اضغط <strong>إضافة علبة Gmail</strong>، اختر <strong>تسجيل الدخول عبر Google (OAuth)</strong>، ثم أكمل الموافقة في المتصفح.</li>
             </ol>
             <p style={{ margin: '8px 0 0', lineHeight: 1.8 }}>
-              <strong>ملاحظات مهمة:</strong> إذا بقيت شاشة الموافقة في وضع <strong>Testing</strong> فقد تنتهي صلاحية الربط بعد
-              7 أيام؛ اضغط <strong>Publish app</strong> لتفادي ذلك. لا تُدخل كلمة مرور Gmail داخل Boite Mail عند الربط
-              عبر Google. يتم حفظ بيانات الربط محليًا فقط على هذا الجهاز.
+              <strong>مهم:</strong> بعد النشر (Production) أعد ربط العلبة مرة واحدة. لا حاجة لـ Google Verification للاستخدام الشخصي؛ يكفي Publish app. يتم حفظ البيانات محليًا فقط.
             </p>
           </div>
 
@@ -448,6 +566,7 @@ export function MailboxesSection({ settings, setSettings, toast }: MailboxesProp
             )}
           </div>
         </form>
+        )}
       </section>
 
       <section className="card settings-card">
